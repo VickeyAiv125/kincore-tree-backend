@@ -18,6 +18,9 @@ import { seedGovernance } from './modules/05-governance.js';
 import { seedOps } from './modules/06-ops.js';
 
 async function main() {
+    if (process.env.NODE_ENV === 'production' || process.env.DEMO_SEED_ALLOWED !== 'true') {
+        throw new Error('Demo seed is limited to development. Set DEMO_SEED_ALLOWED=true for this run only.');
+    }
     const started = Date.now();
     log('Starting upsert demo seed…');
     log(`Password for all demo accounts: ${DEMO.password}`);

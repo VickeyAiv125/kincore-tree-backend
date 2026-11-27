@@ -94,8 +94,7 @@ export async function seedCommerce(byEmail) {
         }
     ];
 
-    // Unique on order_number — clear prior demo numbers then upsert by id
-    await sb.from('orders').delete().in('order_number', ['DEMO-ORD-1001', 'DEMO-ORD-1002']);
+    // Fixed IDs and order numbers keep this seed repeatable without deleting orders.
     const { error: orderErr } = await sb.from('orders').upsert(orderRows, { onConflict: 'id' });
     if (orderErr) warn('upsert orders failed:', orderErr.message);
     else log('✓ orders (2)');

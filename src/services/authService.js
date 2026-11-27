@@ -1,6 +1,15 @@
 import crypto from 'crypto';
+import { createClient } from '@supabase/supabase-js';
 import { supabase } from '../config/supabaseClient.js';
 import { sendEmail } from './emailService.js';
+
+// Password sign-in changes the auth state of its client. Keep it separate from
+// the service-role client used for role and family queries.
+const createPasswordAuthClient = () => createClient(
+    process.env.SUPABASE_URL,
+    process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY,
+    { auth: { persistSession: false, autoRefreshToken: false } }
+);
 
 const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const OTP_DIGITS = 6;
@@ -627,6 +636,7 @@ export const AuthService = {
     },
 
     async login({ email, password, identifier }) {
+        const passwordAuthClient = createPasswordAuthClient();
         const raw = String(identifier || email || '').trim().toLowerCase().replace(/[“”"']/g, '');
         if (!raw || !password) {
             throw new Error('Email or username and password are required');
@@ -660,7 +670,7 @@ export const AuthService = {
             }
         }
 
-        const { data, error } = await supabase.auth.signInWithPassword({ email: cleanEmail, password });
+        const { data, error } = await passwordAuthClient.auth.signInWithPassword({ email: cleanEmail, password });
 
         if (error) {
             // KCC accounts are created without a local password. The same email and
@@ -692,7 +702,7 @@ export const AuthService = {
             .single();
 
         if (userRecord?.status === 'suspended') {
-            await supabase.auth.signOut();
+            await passwordAuthClient.auth.signOut();
             throw new Error('Your account has been suspended. Please contact support.');
         }
 
@@ -710,7 +720,7 @@ export const AuthService = {
         }
 
         if (blockedUnverified) {
-            await supabase.auth.signOut();
+            await passwordAuthClient.auth.signOut();
             throw new Error('Please verify your email with the OTP sent during signup before signing in.');
         }
 

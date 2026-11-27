@@ -28,7 +28,6 @@ export async function seedOps(byEmail) {
     const devops = byEmail['devops@admin.com'];
     const owner = byEmail['owner@admin.com'];
     const member1 = byEmail['member1@demo.kincore'];
-    const business = byEmail['business@admin.com'];
 
     await upsert('background_jobs', JOB_SEEDS, { onConflict: 'id' });
 
@@ -77,8 +76,7 @@ export async function seedOps(byEmail) {
         priority: 'medium',
         status: 'open',
         category: 'events',
-        family_space_id: DEMO.spaceId,
-        assigned_to: business.id
+        family_space_id: DEMO.spaceId
     }, { onConflict: 'id' });
 
     await upsert('ticket_messages', {

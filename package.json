@@ -7,6 +7,7 @@
     "start": "node index.js",
     "dev": "nodemon index.js",
     "seed:demo": "node scripts/demo-seed/seed.js",
+    "seed:local-admin": "node scripts/seed-local-admin.js",
     "seed:app-requests": "node scripts/demo-seed/seed-app-requests.js",
     "seed:find-yourself": "node scripts/demo-seed/seed-find-yourself.js",
     "test": "echo \"Error: no test specified\" && exit 1"

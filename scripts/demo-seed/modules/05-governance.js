@@ -12,6 +12,7 @@ export async function seedGovernance(byEmail) {
     const member1 = byEmail['member1@demo.kincore'];
     const member2 = byEmail['member2@demo.kincore'];
     const auditor = byEmail['auditor@admin.com'];
+    const branch = byEmail['branch@admin.com'];
     const P = DEMO.persons;
 
     await upsert('claims', [
@@ -40,6 +41,19 @@ export async function seedGovernance(byEmail) {
             claimed_at: new Date(Date.now() - 7 * 86400000).toISOString()
         }
     ], { onConflict: 'id' });
+
+    await upsert('branch_edit_requests', {
+        id: 'a5100000-0000-4000-8000-000000000001',
+        family_space_id: DEMO.spaceId,
+        branch_id: DEMO.branchNorthId,
+        requested_by: branch.id,
+        request_type: 'update_info',
+        target_person_id: P.child1,
+        current_value: { birth_date: '1995-07-08', full_name: 'Aisha Chen' },
+        proposed_value: { birth_date: '1995-07-09', full_name: 'Aisha Chen' },
+        reason: 'Demo branch edit approval for Aisha Chen.',
+        status: 'pending'
+    }, { onConflict: 'id' });
 
     await upsert('abuse_reports', [
         {

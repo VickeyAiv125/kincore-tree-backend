@@ -7,10 +7,10 @@ Upsert-only seed that fills every major admin/app module with stable demo data. 
 From `backend/`:
 
 ```bash
-npm run seed:demo
+DEMO_SEED_ALLOWED=true npm run seed:demo
 ```
 
-Requires `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in `backend/.env`.
+Requires `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in `backend/.env` and a non-production environment. This script creates development-only users with a documented demo password; never run it against a live project.
 
 ### App requests only (for `GET /api/app/requests`)
 

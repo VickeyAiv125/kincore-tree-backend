@@ -1860,8 +1860,7 @@ export const createSupportTicket = async (req, res) => {
                 family_space_id: context.familySpaceId,
                 category,
                 subject: title,
-                description,
-                attachment_url: attachment_url || null,
+                description: attachment_url ? `${description}\n\nAttachment: ${attachment_url}` : description,
                 status: 'open'
             })
             .select()
@@ -1934,7 +1933,7 @@ export const listFamilyAdminSupportTickets = async (req, res) => {
         const { data, error } = await supabase
             .from('support_tickets')
             .select(`
-                id, category, subject, description, status, priority, attachment_url,
+                id, category, subject, description, status, priority,
                 created_at, user_id, family_space_id,
                 user:users!user_id (id, first_name, last_name, email)
             `)
