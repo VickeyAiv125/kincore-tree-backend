@@ -87,6 +87,7 @@ async function writeSignupOtpState({
     cleanEmail,
     firstName,
     lastName,
+    language,
     date_of_birth,
     auto_verify,
     otp,
@@ -98,6 +99,7 @@ async function writeSignupOtpState({
         email: cleanEmail,
         first_name: firstName,
         last_name: lastName,
+        language,
         date_of_birth: date_of_birth || null,
         status: 'active',
         updated_at: new Date().toISOString()
@@ -505,7 +507,7 @@ const buildLoginResult = async ({ userId, cleanEmail, authUser, accessToken }) =
 };
 
 export const AuthService = {
-    async signup({ email, password, first_name, last_name, date_of_birth, identifier, handler, wallet_handle, auto_verify = false }) {
+    async signup({ email, password, first_name, last_name, date_of_birth, language, identifier, handler, wallet_handle, auto_verify = false }) {
         const rawId = String(identifier || email || '').trim().replace(/[“”"']/g, '');
         const kccHandler = String(handler || wallet_handle || '').trim();
         if (!rawId || !password) {
@@ -521,6 +523,10 @@ export const AuthService = {
         const cleanEmail = rawId.toLowerCase();
         const firstName = first_name || '';
         const lastName = last_name || '';
+        const requestedLanguage = String(language || 'en').trim().toLowerCase().split(/[_-]/)[0];
+        const signupLanguage = ['en', 'zh', 'es', 'ms', 'ja'].includes(requestedLanguage)
+            ? requestedLanguage
+            : 'en';
         const useCols = await usersHaveOtpColumns();
 
         const { data: existingLocal } = await supabase
@@ -596,6 +602,7 @@ export const AuthService = {
             cleanEmail,
             firstName,
             lastName,
+            language: signupLanguage,
             date_of_birth,
             auto_verify,
             otp,
