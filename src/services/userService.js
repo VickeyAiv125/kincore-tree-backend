@@ -42,15 +42,20 @@ async function safeCount(table, column, userId) {
     }
 }
 
-function resolveStanding({ storedLevel, storedTitle, storedXp, spacesCount, claimedCount, contributionCount }) {
+function resolveStanding({ storedLevel, storedXp, spacesCount, claimedCount, contributionCount }) {
     const stored = Number(storedLevel);
-    if (Number.isFinite(stored) && stored >= 1) {
+    // `users.level` and `users.community_level` default to 1 in the schema.
+    // Treat that baseline as unset so actual participation can determine the level.
+    // Explicit levels 2–10 remain authoritative for backwards compatibility.
+    if (Number.isFinite(stored) && stored > 1) {
         const level = Math.min(10, Math.max(1, Math.round(stored)));
         return {
             xp_points: Number(storedXp) || 0,
             level,
-            level_title: storedTitle || LEVEL_TITLES[level],
-            level_label: `Level ${level} ${storedTitle || LEVEL_TITLES[level]}`
+            // A user-level title can be stale or belong to another level.
+            // The family configuration is applied separately in getMe.
+            level_title: LEVEL_TITLES[level],
+            level_label: `Level ${level} ${LEVEL_TITLES[level]}`
         };
     }
 
@@ -68,7 +73,7 @@ function resolveStanding({ storedLevel, storedTitle, storedXp, spacesCount, clai
     const xp = (spacesCount * 20) + (claimedCount * 50) + (contributionCount * 25);
     const title = LEVEL_TITLES[level];
     return {
-        xp_points: xp,
+        xp_points: Number(storedXp) || xp,
         level,
         level_title: title,
         level_label: `Level ${level} ${title}`
@@ -96,6 +101,22 @@ export const UserService = {
             role: m.role || 'member'
         }));
         const spacesCount = spaces.length;
+        const activeSpaceId = spaces.some((space) => space.id === familySpaceId)
+            ? familySpaceId
+            : spaces[0]?.id || null;
+
+        let familyLevelTitles = {};
+        if (activeSpaceId) {
+            const { data: familySpace } = await supabase
+                .from('family_spaces')
+                .select('settings')
+                .eq('id', activeSpaceId)
+                .maybeSingle();
+            const configured = familySpace?.settings?.community_level_titles;
+            if (configured && typeof configured === 'object' && !Array.isArray(configured)) {
+                familyLevelTitles = configured;
+            }
+        }
 
         const loadClaimedPersons = async (columns) => {
             let query = supabase.from('persons').select(columns).eq('claimed_by', userId);
@@ -137,8 +158,10 @@ export const UserService = {
         const claimedCount = claimedPersons?.length || 0;
 
         const standing = resolveStanding({
-            storedLevel: user.level ?? user.community_level,
-            storedTitle: user.level_title,
+            storedLevel: [user.level, user.community_level]
+                .map((value) => Number(value))
+                .filter((value) => Number.isFinite(value) && value > 1)
+                .sort((a, b) => b - a)[0] ?? 1,
             storedXp: user.xp_points ?? user.xp,
             spacesCount,
             claimedCount,
@@ -148,12 +171,17 @@ export const UserService = {
         const fullName = `${user.first_name || ''} ${user.last_name || ''}`.trim()
             || person?.full_name
             || null;
+        const configuredEnglishTitle = familyLevelTitles?.[String(standing.level)]?.en;
+        const levelTitle = typeof configuredEnglishTitle === 'string' && configuredEnglishTitle.trim()
+            ? configuredEnglishTitle.trim()
+            : standing.level_title;
 
         return {
             ...user,
             full_name: fullName,
             family_id: user.family_id || spaces[0]?.id || null,
             family_name: user.family_name || spaces[0]?.name || null,
+            family_space_id: activeSpaceId,
             spaces,
             spaces_count: spacesCount,
             person_id: person?.id || user.person_id || null,
@@ -164,8 +192,9 @@ export const UserService = {
             life_years: lifeYears,
             xp_points: standing.xp_points,
             level: standing.level,
-            level_title: standing.level_title,
-            level_label: standing.level_label
+            level_title: levelTitle,
+            level_label: `Level ${standing.level} ${levelTitle}`,
+            community_level_titles: familyLevelTitles
         };
     },
 

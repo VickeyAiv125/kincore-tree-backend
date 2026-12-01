@@ -18,6 +18,27 @@ const OWNER_ROLES = ['owner'];
 const PLATFORM_FALLBACK_ROLES = ['superadmin', 'super_admin', 'family', 'family_admin', 'family-admin', 'owner', 'admin'];
 const SYSTEM_ADMIN_EMAILS = ['family@admin.com', 'superadmin@kincore.com'];
 
+const normalizeCommunityLevelTitles = (value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error('Community level titles must be an object keyed by level.');
+    }
+
+    const normalized = {};
+    for (let level = 1; level <= 10; level += 1) {
+        const entry = value[String(level)] || {};
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            throw new Error(`Titles for level ${level} must contain English and Chinese values.`);
+        }
+        const en = entry.en == null ? '' : String(entry.en).trim();
+        const zh = entry.zh == null ? '' : String(entry.zh).trim();
+        if (en.length > 100 || zh.length > 100) {
+            throw new Error(`Titles for level ${level} must be 100 characters or fewer.`);
+        }
+        normalized[String(level)] = { en, zh };
+    }
+    return normalized;
+};
+
 const isUuid = (value) =>
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value || '');
 
@@ -1105,7 +1126,7 @@ export const updateFamilyAdminSettings = async (req, res) => {
         if (!context) return;
 
         const topLevelKeys = ['name', 'description', 'code', 'status', 'category', 'region', 'contact_email', 'contact_phone', 'visibility'];
-        const settingsKeys = ['origin_location', 'registration_rules', 'default_visibility', 'notifications', 'logo_url'];
+        const settingsKeys = ['origin_location', 'registration_rules', 'default_visibility', 'notifications', 'logo_url', 'community_level_titles'];
 
         const topLevelUpdates = {};
         const settingsUpdates = {};
@@ -1117,6 +1138,14 @@ export const updateFamilyAdminSettings = async (req, res) => {
         settingsKeys.forEach((key) => {
             if (Object.prototype.hasOwnProperty.call(req.body, key)) settingsUpdates[key] = req.body[key];
         });
+
+        if (Object.prototype.hasOwnProperty.call(settingsUpdates, 'community_level_titles')) {
+            try {
+                settingsUpdates.community_level_titles = normalizeCommunityLevelTitles(settingsUpdates.community_level_titles);
+            } catch (validationError) {
+                return res.status(400).json({ error: validationError.message });
+            }
+        }
 
         if (!Object.keys(topLevelUpdates).length && !Object.keys(settingsUpdates).length) {
             return res.status(400).json({ error: 'No supported settings provided' });
