@@ -2,6 +2,7 @@ import express from 'express';
 import {
     searchTreeMembers,
     getTreeData,
+    getFamilyTreeDirectory,
     addParent,
     addChild,
     addFamilyMember,
@@ -16,6 +17,7 @@ const router = express.Router();
 
 // Get full tree data (Requires Auth, handles internal RBAC for Admin vs Member)
 router.get('/data', authMiddleware, optionalPlatformAdmin, getTreeData);
+router.get('/directory', authMiddleware, optionalPlatformAdmin, getFamilyTreeDirectory);
 
 // After Google login the web app calls this with no family id and no bearer
 // token. A 401 makes the app erase the new session and show Sign Up again.

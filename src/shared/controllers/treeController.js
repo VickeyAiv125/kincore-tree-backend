@@ -745,9 +745,84 @@ export const searchTreeMembers = async (req, res) => {
 };
 
 /**
- * Get full Tree Data (Nodes + Relationships) for a specific family space.
- * Accessible by Space Members OR Platform Admins.
+ * Paginated member directory for one family space.
+ * Shares the tree's membership check and omits sensitive profile fields.
  */
+export const getFamilyTreeDirectory = async (req, res) => {
+    try {
+        let familySpaceId = String(req.query.family_space_id || '').trim();
+        const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+        const pageSize = Math.min(100, Math.max(1, Number.parseInt(req.query.page_size, 10) || 25));
+        const query = String(req.query.query || '')
+            .replace(/[^\p{L}\p{N}\s'-]/gu, '')
+            .trim()
+            .slice(0, 100);
+
+        if (!familySpaceId) {
+            const { data: memberships, error: membershipError } = await supabase
+                .from('family_memberships')
+                .select('family_space_id, role')
+                .eq('user_id', req.user.id);
+            if (membershipError) throw membershipError;
+            familySpaceId = memberships?.find((membership) => membership.role === 'owner')?.family_space_id
+                || memberships?.[0]?.family_space_id
+                || '';
+        }
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(familySpaceId)) {
+            return res.status(400).json({ error: 'A valid family_space_id is required' });
+        }
+
+        if (!req.adminRole) {
+            const { data: membership, error: membershipError } = await supabase
+                .from('family_memberships')
+                .select('role')
+                .eq('family_space_id', familySpaceId)
+                .eq('user_id', req.user.id)
+                .maybeSingle();
+            if (membershipError) throw membershipError;
+            if (!membership) return res.status(403).json({ error: 'Access denied to this family space' });
+        }
+
+        const { data: trees, error: treeError } = await supabase
+            .from('clan_trees')
+            .select('id')
+            .eq('family_space_id', familySpaceId);
+        if (treeError) throw treeError;
+        const treeIds = (trees || []).map((tree) => tree.id);
+        const familyScope = treeIds.length
+            ? `family_space_id.eq.${familySpaceId},clan_tree_id.in.(${treeIds.join(',')})`
+            : `family_space_id.eq.${familySpaceId}`;
+
+        let dbQuery = supabase
+            .from('persons')
+            .select('id, first_name, last_name, full_name, avatar_url, gender, is_alive, status, claimed_by', { count: 'exact' })
+            .or(familyScope)
+            .or('status.is.null,status.neq.deleted');
+        if (query) {
+            dbQuery = dbQuery.or(`full_name.ilike.%${query}%,first_name.ilike.%${query}%,last_name.ilike.%${query}%`);
+        }
+        const offset = (page - 1) * pageSize;
+        const { data, count, error } = await dbQuery
+            .order('full_name', { ascending: true, nullsFirst: false })
+            .order('id', { ascending: true })
+            .range(offset, offset + pageSize - 1);
+        if (error) throw error;
+
+        res.set('Cache-Control', 'no-store');
+        return res.json({
+            family_space_id: familySpaceId,
+            members: data || [],
+            page,
+            page_size: pageSize,
+            total: count || 0,
+            total_pages: Math.ceil((count || 0) / pageSize),
+        });
+    } catch (error) {
+        return res.status(500).json({ error: error.message });
+    }
+};
+
+/** Get full Tree Data (Nodes + Relationships) for a specific family space. */
 export const getTreeData = async (req, res) => {
     try {
         let { family_space_id } = req.query;
