@@ -31,6 +31,12 @@ export const proxyPlenorV1 = async (req, res) => {
             validateStatus: () => true
         });
 
+        // The Flutter client treats HTTP 401 from its own API as an expired
+        // Kincore session. PlenorHub uses a separate KCC wallet token, so do
+        // not let an upstream wallet-auth failure log the user out of Kincore.
+        if (response.status === 401) {
+            return res.status(502).json({ error: 'PlenorHub rejected the KCC wallet session. Sign in to KCC again.' });
+        }
         res.status(response.status).json(response.data);
     } catch (err) {
         const status = err.response?.status || 502;

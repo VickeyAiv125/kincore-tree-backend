@@ -100,8 +100,15 @@ This section contains literally every consumer-facing endpoint utilized by the R
 * **`GET /api/marketplace/items`**: Lists available merchandise, tree posters, and DNA kits.
 * **`POST /api/orders`**: Places a new e-commerce order for physical printings or digital downloads.
 * **`GET /api/orders/my-orders`**: Retrieves user order history, shipping status, and receipts.
-* **`GET /api/ledger/balance`**: Retrieves user Kincore Coin (KCC) rewards balance.
-* **`GET /api/ledger/transactions`**: Lists debit/credit transactions for platform rewards.
+* **`GET /api/ledger/balance`**: Proxies the signed-in user's current wallet balance from BigK.
+* **`GET /api/ledger/history`**: Lists the signed-in user's locally mirrored KCC ledger entries.
+* **`GET /api/ledger/activity`**: Reads transaction activity directly from BigK using the linked wallet session (`x-kcc-wallet-token`).
+* **`GET /api/ledger/tasks`**: Lists active reward tasks from BigK, with duplicate task types collapsed.
+* **`POST /api/ledger/tasks/:taskId/claim`**: Claims an eligible BigK task. Requires the Kincore bearer, matching KCC ID token, and `Idempotency-Key`.
+* **`POST /api/ledger/tasks/:taskId/submit`**: Submits task proof to BigK. Request body: `{ "proof": "..." }`.
+* **`POST /api/ledger/transfer`**: Transfers KCC to a BigK wallet handle and mirrors the confirmed/pending transaction locally. Requires the Kincore session `Authorization` bearer, the linked KCC ID token in `x-kcc-wallet-token`, and an `Idempotency-Key` header. Request body: `{ "to_handle": "recipient", "amount": "15.00" }`. The backend verifies that the KCC token's account email matches the signed-in Kincore account and forwards the idempotency key to BigK `POST /app/transfer`.
+
+BigK remains the source of truth for reward tasks, wallet activity, balances, claims, and KCC orders. These endpoints do not insert or seed local rewards. The PlenorHub products shown as redeemable are filtered to live, in-stock products with a positive `token_price`; orders are submitted to PlenorHub's `/app/orders` endpoint, which charges the wallet immediately.
 
 ### 1.8 Media Repository & File Uploads
 * **`GET /api/media`**: Retrieves all media items for a family space (`?family_space_id=UUID&type=image`).

@@ -112,15 +112,31 @@ class ClientApiService {
         throw err;
     }
 
-    async transferCoins(token, recipientHandle, amount, note) {
+    async getKccUserInfo(token) {
+        const base = (process.env.KCC_ID_BASE_URL || 'https://uat-auth.bigkpay.com').replace(/\/$/, '');
+        const response = await axios.get(`${base}/kccid/v1/userinfo`, {
+            headers: {
+                Authorization: `Bearer ${String(token || '').replace(/^Bearer\s+/i, '').trim()}`,
+                Accept: 'application/json'
+            },
+            timeout: 10000
+        });
+        return response.data;
+    }
+
+    async transferCoins(token, recipientHandle, amount, idempotencyKey) {
         try {
             const base = this.getBigKAdminBase();
             const bearer = String(token || '').replace(/^Bearer\s+/i, '').trim();
             const response = await axios.post(
                 `${base}/app/transfer`,
-                { recipient_handle: recipientHandle, amount, note },
+                { to_handle: recipientHandle, amount: Number(amount).toFixed(2) },
                 {
-                    headers: { Authorization: `Bearer ${bearer}`, Accept: 'application/json' },
+                    headers: {
+                        Authorization: `Bearer ${bearer}`,
+                        Accept: 'application/json',
+                        'Idempotency-Key': idempotencyKey
+                    },
                     timeout: 15000
                 }
             );
@@ -129,6 +145,39 @@ class ClientApiService {
             console.error('Error performing external transfer:', err.message);
             throw err;
         }
+    }
+
+    async getWalletTasks(token) {
+        return this.requestBigK('/app/tasks', token, 'get');
+    }
+
+    async claimWalletTask(token, taskId, idempotencyKey) {
+        return this.requestBigK(`/app/tasks/${encodeURIComponent(taskId)}/claim`, token, 'post', {}, idempotencyKey);
+    }
+
+    async submitWalletTask(token, taskId, proof) {
+        return this.requestBigK(`/app/tasks/${encodeURIComponent(taskId)}/submit`, token, 'post', { proof });
+    }
+
+    async getWalletTransactions(token, query = {}) {
+        return this.requestBigK('/app/transactions', token, 'get', query);
+    }
+
+    async requestBigK(path, token, method = 'get', data = undefined, idempotencyKey = null) {
+        const headers = {
+            Authorization: `Bearer ${String(token || '').replace(/^Bearer\s+/i, '').trim()}`,
+            Accept: 'application/json'
+        };
+        if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+        const response = await axios({
+            method,
+            url: `${this.getBigKAdminBase()}${path}`,
+            params: method === 'get' ? data : undefined,
+            data: method === 'get' ? undefined : data,
+            headers,
+            timeout: 15000
+        });
+        return response.data;
     }
 
     // --- Mall / Products Methods ---

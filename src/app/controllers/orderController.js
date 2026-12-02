@@ -10,7 +10,7 @@ export const getProducts = async (req, res) => {
         const products = await clientApi.getAppProducts(req.query, token);
         res.json(products);
     } catch (err) {
-        const status = err.response?.status || 502;
+        const status = err.response?.status === 401 ? 502 : err.response?.status || 502;
         res.status(status).json(err.response?.data || { error: err.message });
     }
 };
@@ -21,7 +21,7 @@ export const getProductById = async (req, res) => {
         const product = await clientApi.getAppProductById(req.params.id, req.query, token);
         res.json(product);
     } catch (err) {
-        const status = err.response?.status || 502;
+        const status = err.response?.status === 401 ? 502 : err.response?.status || 502;
         res.status(status).json(err.response?.data || { error: err.message });
     }
 };

@@ -53,6 +53,7 @@ dotenv.config({ path: path.join(__dirname, '.env') });
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+const runBackgroundJobs = process.env.RUN_BACKGROUND_JOBS !== 'false';
 
 // Required behind nginx so express-rate-limit can read X-Forwarded-For safely.
 app.set('trust proxy', 1);
@@ -185,6 +186,11 @@ app.use((err, req, res, next) => {
 
 app.listen(PORT, async () => {
     console.log(`Kincore Tree v3.0 API running on port ${PORT}`);
+    if (!runBackgroundJobs) {
+        console.log('[Startup] Background jobs disabled by RUN_BACKGROUND_JOBS=false');
+        return;
+    }
+
     startTelemetryCron(); // Start tracking telemetry in the background
     await initWorkerHeartbeat(); // Start background worker heartbeat
 

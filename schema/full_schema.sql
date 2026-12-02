@@ -615,6 +615,10 @@ CREATE TABLE IF NOT EXISTS public.kcc_ledger (
 );
 CREATE INDEX IF NOT EXISTS idx_kcc_ledger_family_space_id ON public.kcc_ledger(family_space_id);
 CREATE INDEX IF NOT EXISTS idx_kcc_ledger_user_id ON public.kcc_ledger(user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_kcc_ledger_client_transfer_idempotency
+    ON public.kcc_ledger (user_id, external_reference)
+    WHERE type = 'transfer'
+      AND external_reference LIKE 'client-transfer:%';
 
 CREATE TABLE IF NOT EXISTS public.marketplace_listings (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
