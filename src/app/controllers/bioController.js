@@ -1,6 +1,7 @@
 import { supabase } from '../../config/supabaseClient.js';
 import { uploadFile, BUCKETS } from '../../config/storageClient.js';
 import { upload } from '../../shared/controllers/mediaController.js';
+import { recordRewardSubmission } from '../../services/rewardSubmissionService.js';
 
 /**
  * Handle Bio Creation with Multiple Media Uploads
@@ -55,6 +56,8 @@ export const createBio = async (req, res) => {
             .single();
 
         if (error) throw error;
+        await recordRewardSubmission({ userId: user.id, familySpaceId: family_space_id,
+            actionType: 'family_bio', sourceType: 'family_bios', sourceId: data.id });
         res.status(201).json(data);
     } catch (err) {
         res.status(500).json({ error: err.message });

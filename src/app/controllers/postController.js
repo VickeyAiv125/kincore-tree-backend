@@ -10,6 +10,7 @@ import {
     normalizeVisibility
 } from '../../utils/postSettings.js';
 import multer from 'multer';
+import { recordRewardSubmission } from '../../services/rewardSubmissionService.js';
 
 // Multer setup for post media uploads (images/videos)
 const storage = multer.memoryStorage();
@@ -206,6 +207,8 @@ export const createPost = async (req, res) => {
 
         if (error) throw error;
         await logActivity(user.id, 'CREATE_POST', 'posts', data.id, null, data);
+        await recordRewardSubmission({ userId: user.id, familySpaceId: family_space_id,
+            actionType: 'family_post', sourceType: 'posts', sourceId: data.id });
 
         const { dispatchNotification } = await import('../../services/notificationService.js');
         dispatchNotification(

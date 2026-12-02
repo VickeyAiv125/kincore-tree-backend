@@ -103,6 +103,8 @@ app.use(cors({
         'Authorization',
         'Accept',
         'x-family-space-id',
+        'x-kcc-wallet-token',
+        'Idempotency-Key',
         'X-Requested-With',
         'x-request-id',
     ],

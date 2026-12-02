@@ -5,6 +5,7 @@ import { assertParentChildDob } from '../utils/parentChildDob.js';
 import { enrichPersonWithAccountDob, fillPersonsDobFromUsers } from '../utils/personDobEnrichment.js';
 import { collectDisconnectedPersonIds } from '../utils/treePruneDisconnected.js';
 import { normalizeFamilyRole } from '../../utils/familyRolePolicy.js';
+import { recordRewardSubmission } from '../../services/rewardSubmissionService.js';
 
 const PARENT_ROLES = new Set(['father', 'mother', 'parent']);
 const PARENT_LINKS = new Set(['biological', 'adoptive', 'step-parent', 'foster', 'guardian', 'unknown']);
@@ -343,6 +344,8 @@ export const addParent = async (req, res) => {
         }
 
         await logActivity(user.id, 'ADD_PARENT', 'persons', parent.id, family_space_id);
+        await recordRewardSubmission({ userId: user.id, familySpaceId: family_space_id,
+            actionType: 'add_relative', sourceType: 'persons', sourceId: parent.id });
         const invite = await notifyTreeMemberAddedByEmail({
             email,
             firstName: first_name,
@@ -452,6 +455,8 @@ export const addChild = async (req, res) => {
         }
 
         await logActivity(user.id, 'ADD_CHILD', 'persons', child.id, family_space_id);
+        await recordRewardSubmission({ userId: user.id, familySpaceId: family_space_id,
+            actionType: 'add_relative', sourceType: 'persons', sourceId: child.id });
         const invite = await notifyTreeMemberAddedByEmail({
             email,
             firstName: first_name,
@@ -589,6 +594,8 @@ export const addFamilyMember = async (req, res) => {
         }
 
         await logActivity(user.id, 'ADD_MEMBER', 'persons', personId, family_space_id);
+        if (createdPersonId) await recordRewardSubmission({ userId: user.id, familySpaceId: family_space_id,
+            actionType: 'add_relative', sourceType: 'persons', sourceId: personId });
         const invite = await notifyTreeMemberAddedByEmail({
             email,
             firstName: first_name,

@@ -18,6 +18,8 @@ import {
     continueFacebookSignIn
 } from '../../services/facebookAuthService.js';
 import { getKccClientConfig, loginWithKccId } from '../../services/kccAuthService.js';
+import { clientApi } from '../../services/clientApiService.js';
+import { linkKccIdentity, validateKccSession } from '../../services/kccIdentityLinkService.js';
 import {
     buildOAuthCallbackRedirect,
     parseOAuthStartQuery,
@@ -340,6 +342,38 @@ export const kccLogin = async (req, res) => {
             requires_2fa: Boolean(err.requires_2fa),
             challenge_token: err.challenge_token || undefined
         });
+    }
+};
+
+/** Explicitly link two authenticated accounts without trusting matching emails. */
+export const linkKccAccount = async (req, res) => {
+    try {
+        let token = String(req.body?.kcc_access_token || '').trim();
+        if (!token) {
+            const identifier = String(req.body?.identifier || '').trim();
+            const password = String(req.body?.password || '');
+            if (!identifier || !password) {
+                return res.status(400).json({ error: 'KCC ID credentials or access token are required.' });
+            }
+            const { baseUrl, clientId } = getKccClientConfig();
+            const response = await fetch(`${baseUrl}/kccid/v1/login`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                body: JSON.stringify({ identifier, password, client_id: clientId, scope: 'openid profile email' })
+            });
+            const result = await response.json().catch(() => ({}));
+            if (!response.ok || !result.access_token) {
+                return res.status(response.status >= 400 && response.status < 600 ? response.status : 401)
+                    .json({ error: 'KCC ID authentication failed.' });
+            }
+            token = result.access_token;
+        }
+        const profile = await clientApi.getKccUserInfo(token);
+        validateKccSession(token, profile, process.env.KCC_CLIENT_ID || 'kincore');
+        const link = await linkKccIdentity(req.user.id, profile);
+        res.json({ kcc_user_id: link.kcc_user_id, wallet_linked: Boolean(link.wallet_id) });
+    } catch (err) {
+        res.status(err.status || 502).json({ error: err.message });
     }
 };
 

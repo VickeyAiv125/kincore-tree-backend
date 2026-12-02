@@ -7,6 +7,8 @@ import {
     ensureUserFromGoogleProfile as ensureUserFromSocialProfile
 } from './googleAuthService.js';
 import { AuthService } from './authService.js';
+import { linkKccIdentity } from './kccIdentityLinkService.js';
+import { maybeProvisionKccWallet } from './kccWalletProvisionService.js';
 
 const trim = (v) => String(v || '').trim();
 
@@ -229,19 +231,36 @@ export const loginWithKccId = async ({ identifier, password, skipLocalFallback =
         throw new Error('KCC ID account has no email. Use an email-linked KCC account.');
     }
 
+    if (!profile.sub || !/^[0-9a-f-]{36}$/i.test(profile.sub)) {
+        throw new Error('KCC ID did not return a valid immutable user ID.');
+    }
+    const { supabase } = await import('../config/supabaseClient.js');
+    const { data: mapped, error: mappingError } = await supabase.from('kcc_identity_links')
+        .select('kincore_user_id, users(email)')
+        .eq('kcc_user_id', profile.sub).maybeSingle();
+    if (mappingError) throw mappingError;
+    if (mapped?.users?.email) profile.email = mapped.users.email;
+    const { data: existingByEmail, error: emailError } = await supabase.from('users')
+        .select('id').ilike('email', profile.email).maybeSingle();
+    if (emailError) throw emailError;
+    if (existingByEmail && existingByEmail.id !== mapped?.kincore_user_id) {
+        const error = new Error('Sign in to your existing Kincore account, then link your KCC ID.');
+        error.status = 409;
+        throw error;
+    }
     const ensured = await ensureUserFromSocialProfile(profile);
-    // Keep the KCC password on the local account so email/password login accepts it too.
-    if (ensured?.userId && cleanPass) {
-        try {
-            const { supabase } = await import('../config/supabaseClient.js');
-            const { error: passErr } = await supabase.auth.admin.updateUserById(ensured.userId, {
-                password: cleanPass,
-                email_confirm: true
-            });
-            if (passErr) console.warn('[KCC_LOGIN] local password sync skipped:', passErr.message);
-        } catch (e) {
-            console.warn('[KCC_LOGIN] local password sync skipped:', e.message);
+    await linkKccIdentity(ensured.userId, profile);
+    try {
+        const provisioned = await maybeProvisionKccWallet(accessToken, profile);
+        if (provisioned.wallet_id && provisioned.wallet_id !== profile.wallet_id) {
+            profile.wallet_id = provisioned.wallet_id;
+            await supabase.from('kcc_identity_links')
+                .update({ wallet_id: String(provisioned.wallet_id) })
+                .eq('kincore_user_id', ensured.userId)
+                .eq('kcc_user_id', profile.sub);
         }
+    } catch (error) {
+        console.warn('[KCC_LOGIN] wallet provisioning deferred:', error.message);
     }
     const session = await createSessionForEmail(profile.email);
 

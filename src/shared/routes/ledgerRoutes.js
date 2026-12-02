@@ -2,6 +2,7 @@ import express from 'express';
 import {
     getMyBalance,
     getHistory,
+    getRewardSubmissions,
     transferCoins,
     getWalletTasks,
     claimWalletTask,
@@ -14,6 +15,7 @@ const router = express.Router();
 
 router.get('/balance', authMiddleware, getMyBalance);
 router.get('/history', authMiddleware, getHistory);
+router.get('/reward-submissions', authMiddleware, getRewardSubmissions);
 router.get('/activity', authMiddleware, getProviderActivity);
 router.get('/tasks', authMiddleware, getWalletTasks);
 router.post('/tasks/:taskId/claim', authMiddleware, claimWalletTask);

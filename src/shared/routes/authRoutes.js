@@ -22,6 +22,7 @@ import {
     facebookAuthStatus,
     oauthHandoff,
     kccLogin,
+    linkKccAccount,
     kccAuthStatus
 } from '../controllers/authController.js';
 import { authMiddleware } from '../../middleware/authMiddleware.js';
@@ -48,6 +49,7 @@ router.get('/facebook/status', facebookAuthStatus);
 
 // KCC ID (ecosystem passport) — credential login with client_id=kincore
 router.post('/kcc/login', kccLogin);
+router.post('/kcc/link', authMiddleware, linkKccAccount);
 router.get('/kcc/status', kccAuthStatus);
 
 router.post('/request-otp', requestOtp);

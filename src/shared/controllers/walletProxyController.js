@@ -36,10 +36,10 @@ export const getWalletMe = async (req, res) => {
         if (error || !user) {
             return res.status(401).json({ error: 'Invalid or expired session token.' });
         }
-        const data = await clientApi.getWalletDetailsForKincoreUser(user.id, user.email);
+        const data = await clientApi.getWalletDetailsForKincoreUser(user.id);
         return res.json(data);
     } catch (err) {
-        const status = err.response?.status || 401;
+        const status = err.status || err.response?.status || 502;
         const body = err.response?.data || { error: err.message || 'Wallet not available' };
         return res.status(status).json(body);
     }

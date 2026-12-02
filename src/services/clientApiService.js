@@ -59,31 +59,29 @@ class ClientApiService {
      * Flutter web often calls wallet/me with a Kincore session JWT (not KCC wallet token).
      * Resolve the linked user and read balance via BigK Admin when configured.
      */
-    async getWalletDetailsForKincoreUser(userId, email) {
+    async getWalletDetailsForKincoreUser(userId) {
         const adminToken = await this.getAdminToken();
         if (!adminToken) {
             throw new Error('Wallet service is not configured on the server.');
         }
 
-        const { data: row } = await supabase
-            .from('users')
-            .select('wallet_handle, email')
-            .eq('id', userId)
+        const { data: link, error: linkError } = await supabase
+            .from('kcc_identity_links')
+            .select('wallet_id')
+            .eq('kincore_user_id', userId)
             .maybeSingle();
-
-        const candidates = [
-            row?.wallet_handle,
-            row?.email,
-            email
-        ]
-            .map((v) => String(v || '').trim())
-            .filter(Boolean);
+        if (linkError) throw linkError;
+        if (!link?.wallet_id) {
+            const error = new Error('KCC wallet is not linked to this account.');
+            error.status = 409;
+            throw error;
+        }
 
         const base = this.getBigKAdminBase();
         const headers = { Authorization: `Bearer ${adminToken}`, Accept: 'application/json' };
         let lastResponse = null;
 
-        for (const key of [...new Set(candidates)]) {
+        for (const key of [link.wallet_id]) {
             try {
                 const response = await axios.get(`${base}/wallets/${encodeURIComponent(key)}`, {
                     headers,

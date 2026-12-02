@@ -1,5 +1,6 @@
 import { supabase } from '../../config/supabaseClient.js';
 import { clientApi } from '../../services/clientApiService.js';
+import { requireLinkedKccProfile, validateKccWalletSession } from '../../services/kccIdentityLinkService.js';
 
 /**
  * Get user's current KCC balance (Proxy to BigK).
@@ -37,6 +38,22 @@ export const getHistory = async (req, res) => {
     }
 };
 
+/** Contribution requests awaiting validation; these are not wallet transactions. */
+export const getRewardSubmissions = async (req, res) => {
+    try {
+        const { data, error } = await supabase
+            .from('kcc_reward_submissions')
+            .select('id, action_type, source_type, source_id, status, kcc_amount, bigk_submission_reference, bigk_transaction_reference, created_at')
+            .eq('user_id', req.user.id)
+            .order('created_at', { ascending: false })
+            .limit(50);
+        if (error) throw error;
+        res.json(data || []);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
+
 const requireMatchingKccSession = async (req) => {
     const token = String(req.headers['x-kcc-wallet-token'] || '').trim();
     if (!token) {
@@ -45,14 +62,61 @@ const requireMatchingKccSession = async (req) => {
         throw error;
     }
     const profile = await clientApi.getKccUserInfo(token);
-    const kccEmail = String(profile?.email || profile?.user?.email || '').trim().toLowerCase();
-    const appEmail = String(req.user?.email || '').trim().toLowerCase();
-    if (!kccEmail || !appEmail || kccEmail !== appEmail) {
-        const error = new Error('The KCC wallet session does not match the signed-in account.');
-        error.status = 403;
-        throw error;
-    }
+    validateKccWalletSession(token, profile);
+    await requireLinkedKccProfile(req.user.id, profile);
     return token;
+};
+
+// UAT testers may inspect the shared wallet's task catalog while signed in to
+// Kincore. This exception is read-only; claim, submit and transfer still require
+// an immutable KCC ID link to the signed-in user.
+let uatPreviewSession = null;
+const getConfiguredUatTestToken = async (identifier) => {
+    if (uatPreviewSession?.expiresAt > Date.now() + 60_000) return uatPreviewSession.token;
+    const password = String(process.env.UAT_TEST_WALLET_PASSWORD || '');
+    if (!password) throw new Error('UAT test wallet credentials are not configured.');
+    const baseUrl = String(process.env.KCC_ID_BASE_URL || '').replace(/\/$/, '');
+    const response = await fetch(`${baseUrl}/kccid/v1/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ identifier, password, client_id: 'bigk_wallet', scope: 'commerce wallet' })
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !result.access_token) {
+        throw new Error(`UAT test wallet login failed (${response.status}).`);
+    }
+    const token = result.access_token;
+    const profile = await clientApi.getKccUserInfo(token);
+    validateKccWalletSession(token, profile);
+    if (String(profile?.email || '').trim().toLowerCase() !== identifier) {
+        throw new Error('Configured UAT wallet identity does not match.');
+    }
+    const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+    uatPreviewSession = { token, expiresAt: Number(payload.exp) * 1000 };
+    return token;
+};
+
+const getUatTaskPreviewToken = async (req) => {
+    let token = String(req.headers['x-kcc-wallet-token'] || '').trim();
+    const identifier = String(process.env.UAT_TEST_WALLET_IDENTIFIER || '').trim().toLowerCase();
+    let authHost = '';
+    let bigkHost = '';
+    try {
+        authHost = new URL(process.env.KCC_ID_BASE_URL || '').hostname;
+        bigkHost = new URL(process.env.BIGK_ADMIN_API_BASE || 'https://uat-api.bigkpay.com').hostname;
+    } catch { /* invalid config disables the preview */ }
+    if (process.env.UAT_SHARED_WALLET_TASK_PREVIEW !== 'true' ||
+        !identifier || !authHost.startsWith('uat-') || !bigkHost.startsWith('uat-')) {
+        throw new Error('UAT task preview is not configured.');
+    }
+    if (token) {
+        try {
+            const profile = await clientApi.getKccUserInfo(token);
+            validateKccWalletSession(token, profile);
+            if (String(profile?.email || '').trim().toLowerCase() === identifier) return token;
+        } catch { /* use the configured UAT account for this read-only endpoint */ }
+    }
+    return getConfiguredUatTestToken(identifier);
 };
 
 const walletProviderErrorStatus = (err) =>
@@ -97,9 +161,21 @@ const normalizeProviderList = (response, { dedupeByTaskType = false } = {}) => {
 
 export const getWalletTasks = async (req, res) => {
     try {
-        const token = await requireMatchingKccSession(req);
+        let token;
+        let previewOnly = false;
+        try {
+            token = await requireMatchingKccSession(req);
+        } catch (strictError) {
+            try {
+                token = await getUatTaskPreviewToken(req);
+                previewOnly = true;
+            } catch {
+                throw strictError;
+            }
+        }
         const response = await clientApi.getWalletTasks(token);
-        res.json(normalizeProviderList(response, { dedupeByTaskType: true }));
+        const tasks = normalizeProviderList(response, { dedupeByTaskType: true });
+        res.json(previewOnly ? tasks.map((task) => ({ ...task, preview_only: true })) : tasks);
     } catch (err) {
         res.status(walletProviderErrorStatus(err)).json({
             error: err.message || 'Could not load KCC reward tasks.'
@@ -200,11 +276,8 @@ export const transferCoins = async (req, res) => {
         }
 
         const kccProfile = await clientApi.getKccUserInfo(kccToken);
-        const kccEmail = String(kccProfile?.email || kccProfile?.user?.email || '').trim().toLowerCase();
-        const appEmail = String(user.email || '').trim().toLowerCase();
-        if (!kccEmail || !appEmail || kccEmail !== appEmail) {
-            return res.status(403).json({ error: 'The KCC wallet session does not match the signed-in account.' });
-        }
+        validateKccWalletSession(kccToken, kccProfile);
+        await requireLinkedKccProfile(user.id, kccProfile);
 
         const externalTx = await clientApi.transferCoins(
             kccToken,
