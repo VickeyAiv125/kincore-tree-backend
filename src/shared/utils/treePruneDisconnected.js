@@ -71,10 +71,19 @@ export const collectDisconnectedPersonIds = ({
 } = {}) => {
     const removed = String(removedPersonId || '');
     if (!removed) return [];
+
+    // Only prune nodes that were connected to the removed person before the
+    // removal. Other disconnected components may be unrelated orphans and must
+    // not be deleted as a side effect of removing this node.
+    const { graph: originalGraph } = buildUndirectedGraph(personIds, relations);
+    if (!originalGraph.has(removed)) return [];
+    const affectedBeforeRemoval = reachableFrom(originalGraph, [removed]);
+
     const { remaining, graph } = buildUndirectedGraph(personIds, relations, removed);
+    const affectedRemaining = remaining.filter((id) => affectedBeforeRemoval.has(id));
     const anchors = [...new Set((anchorPersonIds || []).map(String).filter((id) => id && id !== removed && graph.has(id)))];
-    const seeds = anchors.length ? anchors : largestComponentSeeds(graph, remaining);
-    if (!seeds.length) return remaining;
+    const seeds = anchors.length ? anchors : largestComponentSeeds(graph, affectedRemaining);
+    if (!seeds.length) return affectedRemaining;
     const kept = reachableFrom(graph, seeds);
-    return remaining.filter((id) => !kept.has(id));
+    return affectedRemaining.filter((id) => !kept.has(id));
 };

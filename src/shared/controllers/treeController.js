@@ -4,9 +4,14 @@ import { sendEmail } from '../../services/emailService.js';
 import { assertParentChildDob } from '../utils/parentChildDob.js';
 import { enrichPersonWithAccountDob, fillPersonsDobFromUsers } from '../utils/personDobEnrichment.js';
 import { collectDisconnectedPersonIds } from '../utils/treePruneDisconnected.js';
+import { normalizeFamilyRole } from '../../utils/familyRolePolicy.js';
 
 const PARENT_ROLES = new Set(['father', 'mother', 'parent']);
 const PARENT_LINKS = new Set(['biological', 'adoptive', 'step-parent', 'foster', 'guardian', 'unknown']);
+const CLAIMED_PROFILE_MANAGER_ROLES = new Set(['owner', 'family-admin', 'co-admin', 'super-admin']);
+
+const canManageClaimedProfiles = (role) =>
+    CLAIMED_PROFILE_MANAGER_ROLES.has(normalizeFamilyRole(role));
 
 const encodeParentRelation = (relationship, role) => {
     const link = PARENT_LINKS.has(relationship) ? relationship : 'biological';
@@ -740,6 +745,7 @@ export const getTreeData = async (req, res) => {
     try {
         let { family_space_id } = req.query;
         const { user, adminRole } = req;
+        let canManageClaimedPeople = canManageClaimedProfiles(adminRole);
 
         // ── Smart Family Space Resolution (mirrors getMembers logic) ──
         const isValidUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(family_space_id);
@@ -779,6 +785,7 @@ export const getTreeData = async (req, res) => {
             if (!membership) {
                 return res.status(403).json({ error: 'Access denied. You are not a member of this family space.' });
             }
+            canManageClaimedPeople = canManageClaimedProfiles(membership.role);
         }
 
 
@@ -1029,6 +1036,7 @@ export const getTreeData = async (req, res) => {
             relationships: normalizedRelations,
             family_space_id,
             family_name: familyName,
+            can_manage_claimed_people: canManageClaimedPeople,
         });
 
     } catch (err) {
@@ -1131,12 +1139,13 @@ export const deletePerson = async (req, res) => {
         const { person_id: personId } = req.params;
         const familySpaceId = req.body?.family_space_id || req.query?.family_space_id;
         const { user, familyRole } = req;
+        let isMembershipPlaceholder = false;
 
         if (!familySpaceId || !personId) {
             return res.status(400).json({ error: 'family_space_id is required' });
         }
 
-        const { data: person, error: personErr } = await supabase
+        const { data: foundPerson, error: personErr } = await supabase
             .from('persons')
             .select('id, family_space_id, full_name, first_name, last_name, claimed_by, status')
             .eq('id', personId)
@@ -1144,11 +1153,47 @@ export const deletePerson = async (req, res) => {
             .maybeSingle();
 
         if (personErr) throw personErr;
+        let person = foundPerson;
+        if (!person) {
+            // getTreeData synthesizes tree nodes for family memberships that do not
+            // yet have a persons row. Such an orphan can be removed from the tree
+            // without removing the user's family membership or account.
+            const { data: membership, error: membershipErr } = await supabase
+                .from('family_memberships')
+                .select('user_id')
+                .eq('family_space_id', familySpaceId)
+                .eq('user_id', personId)
+                .maybeSingle();
+            if (membershipErr) throw membershipErr;
+
+            if (membership?.user_id) {
+                const { data: profile, error: profileErr } = await supabase
+                    .from('users')
+                    .select('first_name, last_name, email')
+                    .eq('id', membership.user_id)
+                    .maybeSingle();
+                if (profileErr) throw profileErr;
+                const fullName = [profile?.first_name, profile?.last_name]
+                    .filter(Boolean)
+                    .join(' ')
+                    .trim() || profile?.email || 'Family member';
+
+                person = {
+                    id: membership.user_id,
+                    family_space_id: familySpaceId,
+                    full_name: fullName,
+                    claimed_by: membership.user_id,
+                    status: 'active',
+                };
+                isMembershipPlaceholder = true;
+            }
+        }
+
         if (!person || person.status === 'deleted') {
             return res.status(404).json({ error: 'Person not found in this family tree' });
         }
 
-        const adminRoles = new Set(['owner', 'admin', 'co-admin', 'family-admin', 'super_admin']);
+        const adminRoles = new Set(['owner', 'admin', 'co-admin', 'family-admin', 'super_admin', 'super-admin']);
         if (person.claimed_by && !adminRoles.has(familyRole)) {
             return res.status(403).json({
                 error: 'This profile is linked to a member account. Only a family admin can remove it from the tree.'
@@ -1168,6 +1213,27 @@ export const deletePerson = async (req, res) => {
         }
         if (governance?.intercepted) {
             return res.status(202).json({ message: `Removal sent to ${governance.target} for approval.` });
+        }
+
+        if (isMembershipPlaceholder) {
+            // A deleted claimed-person row is the existing tree-hidden marker used
+            // by getTreeData. Leave family_memberships and the user account intact.
+            const { error: markerErr } = await supabase
+                .from('persons')
+                .insert({
+                    family_space_id: familySpaceId,
+                    claimed_by: person.claimed_by,
+                    full_name: person.full_name,
+                    status: 'deleted',
+                });
+            if (markerErr) throw markerErr;
+
+            await logActivity(user.id, 'DELETE_PERSON', 'persons', personId, familySpaceId);
+            return res.json({
+                message: 'Person removed from the family tree',
+                id: personId,
+                removed_disconnected_ids: [],
+            });
         }
 
         const graph = await loadFamilyTreeGraph(familySpaceId, user?.id);
