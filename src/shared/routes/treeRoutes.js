@@ -5,6 +5,8 @@ import {
     getFamilyTreeDirectory,
     addParent,
     addChild,
+    updateParentRelationship,
+    deleteParentRelationship,
     addFamilyMember,
     updatePerson,
     deletePerson,
@@ -40,6 +42,8 @@ router.get('/webview-url', ignoreEmptyWebviewLookup, authMiddleware, getTreeWebv
 // Non-admin edits are intercepted and turned into requests by the controller based on governance mode.
 router.post('/add-parent', authMiddleware, requireFamilyRole('family_space_id', ['owner', 'admin', 'branch-admin', 'editor', 'member']), addParent);
 router.post('/add-child', authMiddleware, requireFamilyRole('family_space_id', ['owner', 'admin', 'branch-admin', 'editor', 'member']), addChild);
+router.patch('/relationship/:relationship_id', authMiddleware, requireFamilyRole('family_space_id', ['owner', 'admin', 'branch-admin', 'editor', 'member']), updateParentRelationship);
+router.delete('/relationship/:relationship_id', authMiddleware, requireFamilyRole('family_space_id', ['owner', 'admin', 'branch-admin', 'editor', 'member']), deleteParentRelationship);
 router.post('/add-member', authMiddleware, requireFamilyRole('family_space_id', ['owner', 'admin', 'branch-admin', 'editor', 'member']), addFamilyMember);
 router.patch('/person/:person_id', authMiddleware, requireFamilyRole('family_space_id', ['owner', 'admin', 'branch-admin', 'editor', 'member']), updatePerson);
 router.delete('/person/:person_id', authMiddleware, requireFamilyRole('family_space_id', ['owner', 'admin', 'branch-admin', 'editor', 'member']), deletePerson);

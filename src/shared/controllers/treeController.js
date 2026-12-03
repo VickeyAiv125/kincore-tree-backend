@@ -8,21 +8,78 @@ import { normalizeFamilyRole } from '../../utils/familyRolePolicy.js';
 import { recordRewardSubmission } from '../../services/rewardSubmissionService.js';
 
 const PARENT_ROLES = new Set(['father', 'mother', 'parent']);
-const PARENT_LINKS = new Set(['biological', 'adoptive', 'step-parent', 'foster', 'guardian', 'unknown']);
+const PARENT_LINKS = new Set(['biological', 'adoptive', 'step-parent', 'foster', 'guardian', 'godparent', 'other', 'unknown']);
 const CLAIMED_PROFILE_MANAGER_ROLES = new Set(['owner', 'family-admin', 'co-admin', 'super-admin']);
 
 const canManageClaimedProfiles = (role) =>
     CLAIMED_PROFILE_MANAGER_ROLES.has(normalizeFamilyRole(role));
 
-const encodeParentRelation = (relationship, role) => {
+export const encodeParentRelation = (relationship, role) => {
     const link = PARENT_LINKS.has(relationship) ? relationship : 'biological';
     const parentRole = PARENT_ROLES.has(role) ? role : 'parent';
     return `parent:${link}:${parentRole}`;
 };
 
-const rejectInvalidRelationDob = (res, role, newDobRaw, targetPerson) => {
+export const relationMetadata = (kind, role, label, verification = 'user_reported') => ({
+    relationship_kind: PARENT_LINKS.has(kind) ? kind : 'biological',
+    relationship_role: PARENT_ROLES.has(role) ? role : 'parent',
+    relationship_label: typeof label === 'string' ? (label.trim() || null) : null,
+    verification_status: verification === 'verified' ? 'verified' : 'user_reported',
+});
+
+export async function assertSafeParentLink(parentId, childId, familySpaceId, relationType) {
+    if (parentId === childId) throw Object.assign(new Error('A person cannot be their own parent.'), { status: 400 });
+    const { data: people, error: peopleError } = await supabase.from('persons').select('id, family_space_id').in('id', [parentId, childId]);
+    if (peopleError) throw peopleError;
+    if ((people || []).length !== 2 || people.some((person) => person.family_space_id !== familySpaceId)) {
+        throw Object.assign(new Error('Both people must belong to the same family space.'), { status: 400 });
+    }
+    const { data: links, error: linkError } = await supabase.from('person_relations')
+        .select('id, person_id_1, person_id_2, relation_type')
+        .eq('person_id_1', parentId).eq('person_id_2', childId);
+    if (linkError) throw linkError;
+    const requestedKind = relationType.split(':')[1] || 'biological';
+    const { data: legacyLinks, error: legacyLinkError } = await supabase.from('person_relationships')
+        .select('id, relationship_type').eq('person_id', parentId).eq('related_person_id', childId);
+    if (legacyLinkError) throw legacyLinkError;
+    if ([...(links || []).map((link) => link.relation_type), ...(legacyLinks || []).map((link) => link.relationship_type)].some((value) => {
+        const existingType = String(value || '').toLowerCase();
+        return (existingType === 'parent' || existingType.startsWith('parent:'))
+            && (existingType.split(':')[1] || 'biological') === requestedKind;
+    })) {
+        throw Object.assign(new Error('This relationship already exists.'), { status: 409 });
+    }
+    // Traverse upward from the proposed parent. If the child is already an ancestor,
+    // adding this edge would create a cycle. Reads are limited to this family space.
+    const visited = new Set();
+    const pending = [parentId];
+    while (pending.length) {
+        const current = pending.pop();
+        if (current === childId) throw Object.assign(new Error('This relationship would create a circular ancestry.'), { status: 400 });
+        if (visited.has(current)) continue;
+        visited.add(current);
+        const { data: parents, error } = await supabase.from('person_relations').select('person_id_1, relation_type')
+            .eq('person_id_2', current).or('relation_type.eq.parent,relation_type.like.parent:%');
+        if (error) throw error;
+        const { data: legacyParents, error: legacyParentsError } = await supabase.from('person_relationships')
+            .select('person_id, relationship_type').eq('related_person_id', current);
+        if (legacyParentsError) throw legacyParentsError;
+        pending.push(...[...(parents || []).map((row) => ({ personId: row.person_id_1, type: row.relation_type })), ...(legacyParents || []).map((row) => ({ personId: row.person_id, type: row.relationship_type }))].filter((row) => {
+            const type = String(row.type || '').toLowerCase();
+            if (!(type === 'parent' || type.startsWith('parent:'))) return false;
+            const kind = type.split(':')[1] || 'biological';
+            return !['guardian', 'godparent'].includes(kind);
+        }).map((row) => row.personId));
+    }
+}
+
+const rejectInvalidRelationDob = (res, role, newDobRaw, targetPerson, relationship, newDobApproximate, newDobPrecision) => {
     try {
-        assertParentChildDob({ role, newDobRaw, targetPerson });
+        assertParentChildDob({
+            role, newDobRaw, targetPerson, relationship,
+            newDobApproximate: newDobApproximate || ['year', 'approximate', 'unknown'].includes(newDobPrecision),
+            targetDobApproximate: targetPerson?.date_of_birth_approximate || ['year', 'approximate', 'unknown'].includes(targetPerson?.date_of_birth_precision),
+        });
         return false;
     } catch (dobErr) {
         res.status(dobErr.status || 400).json({ error: dobErr.message, message: dobErr.message });
@@ -118,7 +175,7 @@ async function handleAdminControlledPending(user, familyRole, family_space_id, r
 async function getTargetPerson(targetPersonId, familySpaceId) {
     const { data, error } = await supabase
         .from('persons')
-        .select('id, family_space_id, clan_tree_id, date_of_birth, birth_date, first_name, last_name, full_name')
+        .select('id, family_space_id, clan_tree_id, date_of_birth, birth_date, date_of_birth_precision, date_of_birth_approximate, first_name, last_name, full_name')
         .eq('id', targetPersonId)
         .eq('family_space_id', familySpaceId)
         .maybeSingle();
@@ -268,11 +325,13 @@ export const addParent = async (req, res) => {
             first_name, last_name, gender, is_alive,
             date_of_birth, place_of_birth, anniversary_date,
             current_location, avatar_url, branch_id, email,
-            parent_role, relationship_to_child
+            parent_role, relationship_to_child, relationship_label,
+            relationship_verification_status, life_status,
+            date_of_birth_precision, date_of_birth_approximate, existing_person_id
         } = req.body;
         const { user, familyRole } = req;
 
-        if (!family_space_id || !target_person_id || !first_name) {
+        if (!family_space_id || !target_person_id || (!existing_person_id && !first_name)) {
             return res.status(400).json({
                 error: 'family_space_id, target_person_id, and first_name are required'
             });
@@ -286,7 +345,7 @@ export const addParent = async (req, res) => {
         }
 
         // Reject an impossible birth date before governance can store the request.
-        if (rejectInvalidRelationDob(res, 'parent', date_of_birth, targetPerson)) return;
+        if (rejectInvalidRelationDob(res, 'parent', date_of_birth, targetPerson, relationship_to_child, date_of_birth_approximate, date_of_birth_precision)) return;
 
         // Enforce Governance
         if (branch_id) {
@@ -302,6 +361,29 @@ export const addParent = async (req, res) => {
             return res.status(202).json({ message: `Request sent to ${governance.target} for approval.` });
         }
 
+        if (existing_person_id) {
+            const existingParent = await getTargetPerson(existing_person_id, family_space_id);
+            if (!existingParent) return res.status(404).json({ error: 'Selected person was not found in this family space.' });
+            const relationType = encodeParentRelation(relationship_to_child, parent_role);
+            try {
+                assertParentChildDob({ role: 'parent', newDobRaw: existingParent.date_of_birth || existingParent.birth_date, targetPerson, relationship: relationship_to_child || 'biological', newDobApproximate: existingParent.date_of_birth_approximate || ['year', 'approximate', 'unknown'].includes(existingParent.date_of_birth_precision), targetDobApproximate: targetPerson.date_of_birth_approximate || ['year', 'approximate', 'unknown'].includes(targetPerson.date_of_birth_precision) });
+            } catch (dobErr) {
+                return res.status(dobErr.status || 400).json({ error: dobErr.message, message: dobErr.message });
+            }
+            await assertSafeParentLink(existingParent.id, target_person_id, family_space_id, relationType);
+            const { error } = await supabase.from('person_relations').insert({
+                clan_tree_id: targetPerson.clan_tree_id || existingParent.clan_tree_id || null,
+                person_id_1: existingParent.id,
+                person_id_2: target_person_id,
+                relation_type: relationType,
+                ...relationMetadata(relationship_to_child, parent_role, relationship_label, relationship_verification_status),
+            });
+            if (error) throw error;
+            if (targetPerson.clan_tree_id && !existingParent.clan_tree_id) await supabase.from('persons').update({ clan_tree_id: targetPerson.clan_tree_id }).eq('id', existingParent.id);
+            await logActivity(user.id, 'LINK_EXISTING_PARENT', 'persons', existingParent.id, family_space_id);
+            return res.status(200).json({ ...existingParent, relationship_added: true });
+        }
+
         // 1. Create the Parent Person
         const { data: parent, error: pError } = await supabase
             .from('persons')
@@ -311,10 +393,13 @@ export const addParent = async (req, res) => {
                 last_name,
                 full_name: `${first_name} ${last_name}`.trim(),
                 gender,
-                is_alive: is_alive === 'true' || is_alive === true,
+                // Keep the legacy boolean usable by older clients; life_status is authoritative.
+                is_alive: life_status ? life_status !== 'deceased' : (is_alive === 'true' || is_alive === true),
+                life_status: ['living', 'deceased', 'unknown'].includes(life_status) ? life_status : null,
                 date_of_birth: date_of_birth || null,
+                date_of_birth_precision: date_of_birth_precision || (date_of_birth ? 'exact' : 'unknown'),
+                date_of_birth_approximate: date_of_birth_approximate === true || date_of_birth_approximate === 'true',
                 place_of_birth,
-                anniversary_date: anniversary_date || null,
                 current_location,
                 avatar_url,
                 branch_id: branch_id || null,
@@ -328,13 +413,16 @@ export const addParent = async (req, res) => {
         createdParentId = parent.id;
 
         // 2. Add Relationship: Parent -> Target (Child)
+        const parentRelationType = encodeParentRelation(relationship_to_child, parent_role);
+        await assertSafeParentLink(parent.id, target_person_id, family_space_id, parentRelationType);
         const { error: rError } = await supabase
             .from('person_relations')
             .insert({
                 clan_tree_id: targetPerson.clan_tree_id || null,
                 person_id_1: parent.id, // Source is Parent
                 person_id_2: target_person_id, // Target is Child
-                relation_type: encodeParentRelation(relationship_to_child, parent_role)
+                relation_type: parentRelationType,
+                ...relationMetadata(relationship_to_child, parent_role, relationship_label, relationship_verification_status)
             });
         if (rError) throw rError;
 
@@ -376,11 +464,13 @@ export const addChild = async (req, res) => {
             first_name, last_name, gender, is_alive,
             date_of_birth, place_of_birth, anniversary_date,
             current_location, avatar_url,
-            school_college, qualification, study_location, branch_id, email
+            school_college, qualification, study_location, branch_id, email,
+            relationship_to_parent, relationship_label, relationship_verification_status,
+            life_status, date_of_birth_precision, date_of_birth_approximate, existing_person_id
         } = req.body;
         const { user, familyRole } = req;
 
-        if (!family_space_id || !target_person_id || !first_name) {
+        if (!family_space_id || !target_person_id || (!existing_person_id && !first_name)) {
             return res.status(400).json({
                 error: 'family_space_id, target_person_id, and first_name are required'
             });
@@ -394,7 +484,7 @@ export const addChild = async (req, res) => {
         }
 
         // Reject an impossible birth date before governance can store the request.
-        if (rejectInvalidRelationDob(res, 'child', date_of_birth, targetPerson)) return;
+        if (rejectInvalidRelationDob(res, 'child', date_of_birth, targetPerson, relationship_to_parent, date_of_birth_approximate, date_of_birth_precision)) return;
 
         // Enforce Governance
         if (branch_id) {
@@ -410,6 +500,30 @@ export const addChild = async (req, res) => {
             return res.status(202).json({ message: `Request sent to ${governance.target} for approval.` });
         }
 
+        if (existing_person_id) {
+            const existingChild = await getTargetPerson(existing_person_id, family_space_id);
+            if (!existingChild) return res.status(404).json({ error: 'Selected person was not found in this family space.' });
+            const relationKind = PARENT_LINKS.has(relationship_to_parent) ? relationship_to_parent : 'biological';
+            const relationType = encodeParentRelation(relationKind, 'parent');
+            try {
+                assertParentChildDob({ role: 'child', newDobRaw: existingChild.date_of_birth || existingChild.birth_date, targetPerson, relationship: relationKind, newDobApproximate: existingChild.date_of_birth_approximate || ['year', 'approximate', 'unknown'].includes(existingChild.date_of_birth_precision), targetDobApproximate: targetPerson.date_of_birth_approximate || ['year', 'approximate', 'unknown'].includes(targetPerson.date_of_birth_precision) });
+            } catch (dobErr) {
+                return res.status(dobErr.status || 400).json({ error: dobErr.message, message: dobErr.message });
+            }
+            await assertSafeParentLink(target_person_id, existingChild.id, family_space_id, relationType);
+            const { error } = await supabase.from('person_relations').insert({
+                clan_tree_id: targetPerson.clan_tree_id || existingChild.clan_tree_id || null,
+                person_id_1: target_person_id,
+                person_id_2: existingChild.id,
+                relation_type: relationType,
+                ...relationMetadata(relationKind, 'parent', relationship_label, relationship_verification_status),
+            });
+            if (error) throw error;
+            if (targetPerson.clan_tree_id && !existingChild.clan_tree_id) await supabase.from('persons').update({ clan_tree_id: targetPerson.clan_tree_id }).eq('id', existingChild.id);
+            await logActivity(user.id, 'LINK_EXISTING_CHILD', 'persons', existingChild.id, family_space_id);
+            return res.status(200).json({ ...existingChild, relationship_added: true });
+        }
+
         // 1. Create the Child Person
         const { data: child, error: cError } = await supabase
             .from('persons')
@@ -419,8 +533,12 @@ export const addChild = async (req, res) => {
                 last_name,
                 full_name: `${first_name} ${last_name}`.trim(),
                 gender,
-                is_alive: is_alive === 'true' || is_alive === true,
+                // Keep the legacy boolean usable by older clients; life_status is authoritative.
+                is_alive: life_status ? life_status !== 'deceased' : (is_alive === 'true' || is_alive === true),
+                life_status: ['living', 'deceased', 'unknown'].includes(life_status) ? life_status : null,
                 date_of_birth: date_of_birth || null,
+                date_of_birth_precision: date_of_birth_precision || (date_of_birth ? 'exact' : 'unknown'),
+                date_of_birth_approximate: date_of_birth_approximate === true || date_of_birth_approximate === 'true',
                 place_of_birth,
                 anniversary_date: anniversary_date || null,
                 current_location,
@@ -439,13 +557,17 @@ export const addChild = async (req, res) => {
         createdChildId = child.id;
 
         // 2. Add Relationship: Target (Parent) -> Child
+        const childRelationKind = PARENT_LINKS.has(relationship_to_parent) ? relationship_to_parent : 'biological';
+        const childRelationType = encodeParentRelation(childRelationKind, 'parent');
+        await assertSafeParentLink(target_person_id, child.id, family_space_id, childRelationType);
         const { error: rError } = await supabase
             .from('person_relations')
             .insert({
                 clan_tree_id: targetPerson.clan_tree_id || null,
                 person_id_1: target_person_id, // Source is Parent
                 person_id_2: child.id, // Target is Child
-                relation_type: 'parent'
+                relation_type: childRelationType,
+                ...relationMetadata(childRelationKind, 'parent', relationship_label, relationship_verification_status)
             });
         if (rError) throw rError;
 
@@ -471,6 +593,86 @@ export const addChild = async (req, res) => {
             await supabase.from('persons').delete().eq('id', createdChildId);
         }
         res.status(500).json({ error: err.message });
+    }
+};
+
+export const updateParentRelationship = async (req, res) => {
+    try {
+        const { relationship_id } = req.params;
+        const { family_space_id, relationship_kind, relationship_role, relationship_label } = req.body;
+        const legacy = req.body?.relationship_source === 'person_relationships';
+        const table = legacy ? 'person_relationships' : 'person_relations';
+        const parentColumn = legacy ? 'person_id' : 'person_id_1';
+        const childColumn = legacy ? 'related_person_id' : 'person_id_2';
+        const typeColumn = legacy ? 'relationship_type' : 'relation_type';
+        if (!relationship_id || !family_space_id || !PARENT_LINKS.has(relationship_kind)) {
+            return res.status(400).json({ error: 'relationship_id, family_space_id, and a valid relationship_kind are required.' });
+        }
+        const { data: relation, error } = await supabase.from(table).select('*').eq('id', relationship_id).maybeSingle();
+        if (error) throw error;
+        const currentType = String(relation?.[typeColumn] || '').toLowerCase();
+        if (!relation || !(currentType === 'parent' || currentType.startsWith('parent:'))) {
+            return res.status(404).json({ error: 'Parent relationship was not found.' });
+        }
+        const parentRole = PARENT_ROLES.has(relationship_role) ? relationship_role : 'parent';
+        const nextType = encodeParentRelation(relationship_kind, parentRole);
+        const { data: duplicates, error: duplicateError } = await supabase.from(table)
+            .select(`id, ${typeColumn}`)
+            .eq(parentColumn, relation[parentColumn]).eq(childColumn, relation[childColumn]).neq('id', relationship_id);
+        if (duplicateError) throw duplicateError;
+        if ((duplicates || []).some((row) => {
+            const type = String(row[typeColumn] || '').toLowerCase();
+            return (type === 'parent' || type.startsWith('parent:'))
+                && (type.split(':')[1] || 'biological') === relationship_kind;
+        })) {
+            return res.status(409).json({ error: 'This relationship type already exists for these people.' });
+        }
+        const { data: people, error: peopleError } = await supabase.from('persons').select('id, family_space_id')
+            .in('id', [relation[parentColumn], relation[childColumn]]);
+        if (peopleError) throw peopleError;
+        if ((people || []).length !== 2 || people.some((person) => person.family_space_id !== family_space_id)) {
+            return res.status(404).json({ error: 'Relationship does not belong to this family space.' });
+        }
+        const { data: updated, error: updateError } = await supabase.from(table).update({
+            [typeColumn]: nextType,
+            ...relationMetadata(relationship_kind, parentRole, relationship_label, relation.verification_status),
+        }).eq('id', relationship_id).select().single();
+        if (updateError) throw updateError;
+        await logActivity(req.user?.id, 'UPDATE_PARENT_RELATIONSHIP', table, relationship_id, family_space_id);
+        return res.json(updated);
+    } catch (err) {
+        return res.status(500).json({ error: err.message || 'Could not update relationship.' });
+    }
+};
+
+export const deleteParentRelationship = async (req, res) => {
+    try {
+        const { relationship_id } = req.params;
+        const familySpaceId = req.body?.family_space_id || req.query?.family_space_id;
+        const legacy = req.body?.relationship_source === 'person_relationships' || req.query?.relationship_source === 'person_relationships';
+        const table = legacy ? 'person_relationships' : 'person_relations';
+        const parentColumn = legacy ? 'person_id' : 'person_id_1';
+        const childColumn = legacy ? 'related_person_id' : 'person_id_2';
+        const typeColumn = legacy ? 'relationship_type' : 'relation_type';
+        if (!relationship_id || !familySpaceId) return res.status(400).json({ error: 'relationship_id and family_space_id are required.' });
+        const { data: relation, error } = await supabase.from(table).select('*').eq('id', relationship_id).maybeSingle();
+        if (error) throw error;
+        const currentType = String(relation?.[typeColumn] || '').toLowerCase();
+        if (!relation || !(currentType === 'parent' || currentType.startsWith('parent:'))) {
+            return res.status(404).json({ error: 'Parent relationship was not found.' });
+        }
+        const { data: people, error: peopleError } = await supabase.from('persons').select('id, family_space_id')
+            .in('id', [relation[parentColumn], relation[childColumn]]);
+        if (peopleError) throw peopleError;
+        if ((people || []).length !== 2 || people.some((person) => person.family_space_id !== familySpaceId)) {
+            return res.status(404).json({ error: 'Relationship does not belong to this family space.' });
+        }
+        const { error: deleteError } = await supabase.from(table).delete().eq('id', relationship_id);
+        if (deleteError) throw deleteError;
+        await logActivity(req.user?.id, 'REMOVE_PARENT_RELATIONSHIP', table, relationship_id, familySpaceId);
+        return res.json({ success: true, relationship_id, person_profiles_preserved: true });
+    } catch (err) {
+        return res.status(500).json({ error: err.message || 'Could not remove relationship.' });
     }
 };
 
@@ -1012,8 +1214,13 @@ export const getTreeData = async (req, res) => {
             related_person_id: r.person_id_2,
             relationship_type: r.relation_type,
             relation_type: r.relation_type,
+            relationship_kind: r.relationship_kind || r.relation_type?.split(':')[1] || 'biological',
+            relationship_role: r.relationship_role || r.relation_type?.split(':')[2] || 'parent',
+            relationship_label: r.relationship_label || null,
+            verification_status: r.verification_status || 'user_reported',
             clan_tree_id: r.clan_tree_id,
             family_space_id,
+            relationship_source: 'person_relations',
         }));
 
         // Also check person_relationships (legacy table from treeController.addChild/addParent)
@@ -1026,7 +1233,7 @@ export const getTreeData = async (req, res) => {
         (rels2 || []).forEach(r => {
             if (!relIdsSeen.has(r.id)) {
                 relIdsSeen.add(r.id);
-                normalizedRelations.push(r); // already has correct field names
+                normalizedRelations.push({ ...r, relationship_source: 'person_relationships' }); // legacy table shape
             }
         });
         

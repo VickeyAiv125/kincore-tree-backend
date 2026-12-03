@@ -12,6 +12,7 @@ import {
 import { loadFamilyKccLedger, summarizeKccRows } from '../../utils/familyKccLedger.js';
 import { assertParentChildDob } from '../../shared/utils/parentChildDob.js';
 import { enrichPersonWithAccountDob } from '../../shared/utils/personDobEnrichment.js';
+import { assertSafeParentLink, encodeParentRelation, relationMetadata } from '../../shared/controllers/treeController.js';
 
 const ADMIN_ROLES = ['owner', 'admin', 'manager', 'editor', 'branch', 'branch-admin', 'family', 'family-admin', 'family_admin', 'co-admin'];
 const OWNER_ROLES = ['owner'];
@@ -2174,14 +2175,17 @@ export const resolveFamilyAdminBranchApproval = async (req, res) => {
             } else if (['add_parent', 'add_child', 'add_family_member'].includes(request.request_type)) {
                 // Shared logic for creating a new person from proposed_value
                 const {
-                    target_person_id, relationship_type, link_existing_id,
+                    target_person_id, relationship_type, link_existing_id, existing_person_id,
+                    relationship_to_child, relationship_to_parent, parent_role,
+                    relationship_label, relationship_verification_status,
                     ...personData
                 } = request.proposed_value;
+                const linkedPersonId = existing_person_id || link_existing_id;
 
                 if (request.request_type === 'add_parent' || request.request_type === 'add_child') {
                     const { data: targetRow } = await supabase
                         .from('persons')
-                        .select('id, first_name, last_name, full_name, date_of_birth, birth_date, claimed_by, user_id')
+                        .select('id, first_name, last_name, full_name, date_of_birth, birth_date, date_of_birth_precision, date_of_birth_approximate, claimed_by, user_id')
                         .eq('id', target_person_id)
                         .maybeSingle();
                     const targetPerson = await enrichPersonWithAccountDob(targetRow);
@@ -2190,6 +2194,9 @@ export const resolveFamilyAdminBranchApproval = async (req, res) => {
                             role: request.request_type === 'add_parent' ? 'parent' : 'child',
                             newDobRaw: request.proposed_value?.date_of_birth,
                             targetPerson,
+                            relationship: relationship_to_child || relationship_to_parent || 'biological',
+                            newDobApproximate: request.proposed_value?.date_of_birth_approximate || ['year', 'approximate', 'unknown'].includes(request.proposed_value?.date_of_birth_precision),
+                            targetDobApproximate: targetPerson?.date_of_birth_approximate || ['year', 'approximate', 'unknown'].includes(targetPerson?.date_of_birth_precision),
                         });
                     } catch (dobErr) {
                         return res.status(400).json({ error: dobErr.message, message: dobErr.message });
@@ -2207,7 +2214,7 @@ export const resolveFamilyAdminBranchApproval = async (req, res) => {
                     cleanPersonData.full_name = `${cleanPersonData.first_name} ${cleanPersonData.last_name}`.trim();
                 }
 
-                let newPersonId = link_existing_id;
+                let newPersonId = linkedPersonId;
 
                 if (!newPersonId) {
                     const { data: newPerson, error: pError } = await supabase
@@ -2230,6 +2237,9 @@ export const resolveFamilyAdminBranchApproval = async (req, res) => {
                     if (request.request_type === 'add_child') {
                         p1 = target_person_id;
                         p2 = newPersonId;
+                        rType = encodeParentRelation(relationship_to_parent, 'parent');
+                    } else if (request.request_type === 'add_parent') {
+                        rType = encodeParentRelation(relationship_to_child, parent_role);
                     } else if (request.request_type === 'add_family_member' && relationship_type) {
                         let type = relationship_type.toLowerCase();
                         if (type === 'child') {
@@ -2241,13 +2251,20 @@ export const resolveFamilyAdminBranchApproval = async (req, res) => {
                         }
                     }
 
+                    if (request.request_type === 'add_parent' || request.request_type === 'add_child') {
+                        await assertSafeParentLink(p1, p2, familySpaceId, rType);
+                    }
+
                     const { error: rError } = await supabase
                         .from('person_relations')
                         .insert({
                             clan_tree_id: targetPerson?.clan_tree_id || null,
                             person_id_1: p1,
                             person_id_2: p2,
-                            relation_type: rType
+                            relation_type: rType,
+                            ...((request.request_type === 'add_parent' || request.request_type === 'add_child')
+                                ? relationMetadata(request.request_type === 'add_parent' ? relationship_to_child : relationship_to_parent, request.request_type === 'add_parent' ? parent_role : 'parent', relationship_label, relationship_verification_status)
+                                : {})
                         });
                     if (rError) throw rError;
 

@@ -53,6 +53,9 @@ dotenv.config({ path: path.join(__dirname, '.env') });
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+// Keep local development bound to loopback when HOST is set in the local .env.
+// Cloud deployments retain Express/Node's existing all-interface default.
+const HOST = process.env.HOST || '0.0.0.0';
 const runBackgroundJobs = process.env.RUN_BACKGROUND_JOBS !== 'false';
 
 // Required behind nginx so express-rate-limit can read X-Forwarded-For safely.
@@ -186,8 +189,8 @@ app.use((err, req, res, next) => {
     });
 });
 
-app.listen(PORT, async () => {
-    console.log(`Kincore Tree v3.0 API running on port ${PORT}`);
+app.listen(PORT, HOST, async () => {
+    console.log(`Kincore Tree v3.0 API running at ${HOST}:${PORT}`);
     if (!runBackgroundJobs) {
         console.log('[Startup] Background jobs disabled by RUN_BACKGROUND_JOBS=false');
         return;
