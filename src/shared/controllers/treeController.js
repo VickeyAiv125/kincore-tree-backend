@@ -1060,6 +1060,12 @@ export const getFamilyTreeDirectory = async (req, res) => {
             .replace(/[^\p{L}\p{N}\s'-]/gu, '')
             .trim()
             .slice(0, 100);
+        const city = String(req.query.city || '')
+            .replace(/[^\p{L}\p{N}\s'-]/gu, '')
+            .trim()
+            .slice(0, 80);
+        const gender = String(req.query.gender || '').trim().toLowerCase();
+        const birthYear = String(req.query.birth_year || '').replace(/\D/g, '').slice(0, 4);
 
         if (!familySpaceId) {
             const { data: memberships, error: membershipError } = await supabase
@@ -1098,11 +1104,22 @@ export const getFamilyTreeDirectory = async (req, res) => {
 
         let dbQuery = supabase
             .from('persons')
-            .select('id, first_name, last_name, full_name, avatar_url, gender, is_alive, status, claimed_by', { count: 'exact' })
+            .select('id, first_name, last_name, full_name, avatar_url, gender, is_alive, status, claimed_by, birth_date, date_of_birth, current_location, place_of_birth, hide_birth_date, hide_location', { count: 'exact' })
             .or(familyScope)
             .or('status.is.null,status.neq.deleted');
         if (query) {
             dbQuery = dbQuery.or(`full_name.ilike.%${query}%,first_name.ilike.%${query}%,last_name.ilike.%${query}%`);
+        }
+        if (city) {
+            dbQuery = dbQuery.or('hide_location.is.null,hide_location.eq.false');
+            dbQuery = dbQuery.or(`current_location.ilike.%${city}%,place_of_birth.ilike.%${city}%`);
+        }
+        if (gender && ['male', 'female', 'other', 'unknown'].includes(gender)) {
+            dbQuery = dbQuery.eq('gender', gender);
+        }
+        if (birthYear.length === 4) {
+            dbQuery = dbQuery.or('hide_birth_date.is.null,hide_birth_date.eq.false');
+            dbQuery = dbQuery.or(`birth_date.ilike.${birthYear}%,date_of_birth.ilike.${birthYear}%`);
         }
         const offset = (page - 1) * pageSize;
         const { data, count, error } = await dbQuery
@@ -1110,11 +1127,25 @@ export const getFamilyTreeDirectory = async (req, res) => {
             .order('id', { ascending: true })
             .range(offset, offset + pageSize - 1);
         if (error) throw error;
+        const safeMembers = (data || []).map((person) => {
+            const safe = { ...person };
+            if (safe.hide_birth_date) {
+                safe.birth_date = null;
+                safe.date_of_birth = null;
+            }
+            if (safe.hide_location) {
+                safe.current_location = null;
+                safe.place_of_birth = null;
+            }
+            delete safe.hide_birth_date;
+            delete safe.hide_location;
+            return safe;
+        });
 
         res.set('Cache-Control', 'no-store');
         return res.json({
             family_space_id: familySpaceId,
-            members: data || [],
+            members: safeMembers,
             page,
             page_size: pageSize,
             total: count || 0,

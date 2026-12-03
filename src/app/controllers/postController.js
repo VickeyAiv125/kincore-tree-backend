@@ -81,9 +81,20 @@ export const getPosts = async (req, res) => {
 export const getReels = async (req, res) => {
     try {
         const { family_space_id, page = 1, limit = 10 } = req.query;
+        const query = String(req.query.query || '').trim().slice(0, 100);
+        if (family_space_id) {
+            const { data: membership, error: membershipError } = await supabase
+                .from('family_memberships')
+                .select('user_id')
+                .eq('family_space_id', family_space_id)
+                .eq('user_id', req.user.id)
+                .maybeSingle();
+            if (membershipError) throw membershipError;
+            if (!membership) return res.status(403).json({ error: 'Access denied to this family space' });
+        }
         const offset = (page - 1) * limit;
 
-        const { data, error } = await supabase
+        let reelsQuery = supabase
             .from('posts')
             .select(`
                 *,
@@ -93,8 +104,10 @@ export const getReels = async (req, res) => {
             `)
             .eq('post_type', 'reel')
             .is('deleted_at', null)
-            .order('created_at', { ascending: false })
-            .range(offset, offset + parseInt(limit) - 1);
+            .order('created_at', { ascending: false });
+        if (query) reelsQuery = reelsQuery.ilike('content', `%${query.replace(/[%_,]/g, '')}%`);
+        if (family_space_id) reelsQuery = reelsQuery.eq('family_space_id', family_space_id);
+        const { data, error } = await reelsQuery.range(offset, offset + Math.min(parseInt(limit, 10) || 10, 50) - 1);
 
         if (error) throw error;
 
