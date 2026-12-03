@@ -107,7 +107,16 @@ async function getRelatives(personId, spaceId) {
         .select('*')
         .or(`person_id_1.in.(${personIds.join(',')}),person_id_2.in.(${personIds.join(',')})`);
 
-    const relatives = [];
+    const relativesByIdentity = new Map();
+
+    const addRelativeOnce = (person, relationToMe) => {
+        // One person can have more than one relationship record (for example,
+        // an adoptive and a biological link). Keep one profile-card entry.
+        const identity = person.claimed_by ? `user:${person.claimed_by}` : `person:${person.id}`;
+        if (!relativesByIdentity.has(identity)) {
+            relativesByIdentity.set(identity, { ...person, relationToMe });
+        }
+    };
 
     (relations || []).forEach(rel => {
         if (rel.person_id_1 === personId) {
@@ -118,7 +127,7 @@ async function getRelatives(personId, spaceId) {
             if (type === 'parent') type = other.gender === 'male' ? 'Son' : 'Daughter'; // I am parent to other -> other is my child
             else if (type === 'spouse') type = other.gender === 'male' ? 'Husband' : 'Wife';
             else if (type === 'sibling') type = other.gender === 'male' ? 'Brother' : 'Sister';
-            relatives.push({ ...other, relationToMe: type });
+            addRelativeOnce(other, type);
         } else if (rel.person_id_2 === personId) {
             // person_id_2 is me
             const other = personMap.get(rel.person_id_1);
@@ -127,11 +136,11 @@ async function getRelatives(personId, spaceId) {
             if (type === 'parent') type = other.gender === 'male' ? 'Father' : 'Mother'; // other is parent to me
             else if (type === 'spouse') type = other.gender === 'male' ? 'Husband' : 'Wife';
             else if (type === 'sibling') type = other.gender === 'male' ? 'Brother' : 'Sister';
-            relatives.push({ ...other, relationToMe: type });
+            addRelativeOnce(other, type);
         }
     });
 
-    return relatives;
+    return [...relativesByIdentity.values()];
 }
 
 const synthesizePersonLifeEvents = (personDetails) => {
@@ -169,6 +178,33 @@ const synthesizePersonLifeEvents = (personDetails) => {
         });
     }
     return events;
+};
+
+const normalizeLifeEventTitle = (title) => String(title || '')
+    .replace(/\bChrismtas\b/gi, 'Christmas')
+    .trim();
+
+const deduplicateLifeEvents = (events) => {
+    const seen = new Set();
+    return events.filter((event) => {
+        const title = normalizeLifeEventTitle(event.title);
+        const date = event.start_date && !Number.isNaN(Date.parse(event.start_date))
+            ? new Date(event.start_date).toISOString().slice(0, 10)
+            : null;
+        const identity = event.id
+            ? `id:${event.id}`
+            : `event:${date || 'undated'}:${title.toLocaleLowerCase()}:${event.description || ''}`;
+        // Also collapse the same titled event imported from a second source
+        // (event row + synthesized profile milestone) on the same calendar day.
+        const semanticIdentity = date
+            ? `date-title:${date}:${title.toLocaleLowerCase()}`
+            : null;
+        if (seen.has(identity) || (semanticIdentity && seen.has(semanticIdentity))) return false;
+        seen.add(identity);
+        if (semanticIdentity) seen.add(semanticIdentity);
+        event.title = title;
+        return true;
+    });
 };
 
 const assertSpaceMember = async (userId, spaceId) => {
@@ -366,7 +402,7 @@ export const getProfile = async (req, res) => {
                 timelineEvents.push(...synthesizePersonLifeEvents(personDetails));
             }
 
-            events = timelineEvents.sort((a, b) => {
+            events = deduplicateLifeEvents(timelineEvents).sort((a, b) => {
                 if (!a.start_date) return 1;
                 if (!b.start_date) return -1;
                 return new Date(a.start_date) - new Date(b.start_date);
@@ -615,7 +651,9 @@ export const getGeneration = async (req, res) => {
                     id: personData.id,
                     name: personData.full_name || `${personData.first_name} ${personData.last_name}`.trim(),
                     avatar_url: personData.avatar_url,
-                    role: curr.level === 1 ? 'Root Ancestor' : 'Existing Family Member'
+                    role: curr.level === 1
+                        ? (personData.claimed_by === req.user.id ? 'You' : 'Root Ancestor')
+                        : 'Existing Family Member'
                 });
             }
 

@@ -24,6 +24,18 @@ export const getAppMembers = async (req, res) => {
             return res.json([]);
         }
 
+        // A single account may have more than one claimed person row in older
+        // family data. Show one card per claimed account without merging
+        // separate, unclaimed people that happen to share a name.
+        const personsByIdentity = new Map();
+        for (const person of persons) {
+            const identity = person.claimed_by ? `user:${person.claimed_by}` : `person:${person.id}`;
+            const group = personsByIdentity.get(identity) || { person, personIds: new Set() };
+            group.personIds.add(person.id);
+            personsByIdentity.set(identity, group);
+        }
+        const uniquePersonGroups = [...personsByIdentity.values()];
+
         const personIds = persons.map(p => p.id);
         
         // Fetch relations for these persons to determine connection tags
@@ -35,9 +47,13 @@ export const getAppMembers = async (req, res) => {
         if (rError) throw rError;
 
         // Process persons and categorize them
-        const enrichedPersons = persons.map(person => {
+        const enrichedPersons = uniquePersonGroups.map(({ person, personIds: groupedPersonIds }) => {
             let relationTag = person.role || 'Member'; 
             let isPeople = false;
+
+            if (String(relationTag).toLowerCase() === 'root ancestor') {
+                relationTag = person.claimed_by === req.user?.id ? 'You' : 'Family Member';
+            }
 
             // Check role first
             if (person.role && (person.role.toLowerCase() === 'friend' || person.role.toLowerCase() === 'neighbor')) {
@@ -46,7 +62,7 @@ export const getAppMembers = async (req, res) => {
             }
 
             // Check explicit relations
-            const personRels = relations.filter(r => r.person_id_1 === person.id || r.person_id_2 === person.id);
+            const personRels = relations.filter(r => groupedPersonIds.has(r.person_id_1) || groupedPersonIds.has(r.person_id_2));
             for (let rel of personRels) {
                 if (rel.relation_type) {
                     const type = rel.relation_type.toLowerCase();
