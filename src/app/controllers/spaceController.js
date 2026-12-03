@@ -18,7 +18,8 @@ export const listSpaces = async (req, res) => {
                     id,
                     name,
                     description,
-                    status
+                    status,
+                    visibility
                 )
             `)
             .eq('user_id', userId);
@@ -52,6 +53,8 @@ export const listSpaces = async (req, res) => {
             name: m.family_spaces.name,
             description: m.family_spaces.description,
             role: m.role,
+            status: m.family_spaces.status || 'active',
+            visibility: m.family_spaces.visibility || null,
             memberCount: countMap[m.family_spaces.id],
             // Hardcoding online for demo purposes as real-time tracking is complex for this scope
             onlineStatus: true 
