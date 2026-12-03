@@ -359,7 +359,11 @@ export const EventService = {
             .single();
 
         if (error) throw error;
-        return this.normalizeEvent(data, userId);
+        const event = this.normalizeEvent(data, userId);
+        if (!event.include_gift_exchange) return event;
+        const { GiftExchangeService } = await import('./giftExchangeService.js');
+        const [giftEvent] = await GiftExchangeService.enrichGiftFlags([event], userId);
+        return giftEvent;
     },
 
     async createEvent(eventData, coverFile = null) {

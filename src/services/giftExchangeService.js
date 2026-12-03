@@ -5,6 +5,37 @@ export const GIFT_STATUSES = ['Not Started', 'Purchased', 'Shipped', 'Delivered'
 
 const toBool = (value) => value === true || value === 'true' || value === '1' || value === 1;
 
+const getInviteMethods = (event) => {
+    const methods = event.invite_methods;
+    if (typeof methods !== 'string') return methods || {};
+    try { return JSON.parse(methods) || {}; } catch { return {}; }
+};
+
+const hasWheelResult = (event) => Boolean(getInviteMethods(event).gift_wheel?.winner_user_id);
+
+// Older wheel spins set the same flag as the pairing draw. Preserve a completed
+// draw when pairing records exist and let the admin run a draw for wheel-only events.
+const completedLegacyDrawIds = async (events) => {
+    const ids = events.filter((event) => event.gift_draw_completed && hasWheelResult(event))
+        .map((event) => event.id);
+    if (!ids.length) return new Set();
+
+    const { data, error } = await supabase
+        .from('gift_exchange_participants')
+        .select('event_id, user_id, recipient_id')
+        .in('event_id', ids)
+        .not('recipient_id', 'is', null);
+    if (error) throw error;
+    return new Set((data || []).filter((row) => row.user_id !== row.recipient_id)
+        .map((row) => row.event_id));
+};
+
+const isPairingDrawCompleted = async (event) => {
+    if (!event.gift_draw_completed) return false;
+    if (!hasWheelResult(event)) return true;
+    return (await completedLegacyDrawIds([event])).has(event.id);
+};
+
 const fisherYates = (arr) => {
     const a = [...arr];
     for (let i = a.length - 1; i > 0; i -= 1) {
@@ -216,7 +247,7 @@ export const GiftExchangeService = {
         const event = await this.getEventOrThrow(eventId);
         await this.assertGiftExchangeEnabled(event);
 
-        if (event.gift_draw_completed) {
+        if (await isPairingDrawCompleted(event)) {
             const err = new Error('Gift draw already completed. Joining is closed.');
             err.status = 400;
             throw err;
@@ -241,7 +272,7 @@ export const GiftExchangeService = {
         return data;
     },
 
-    async draw({ eventId, actorId, force = false }) {
+    async draw({ eventId, actorId }) {
         const event = await this.getEventOrThrow(eventId);
         await this.assertGiftExchangeEnabled(event);
 
@@ -261,13 +292,13 @@ export const GiftExchangeService = {
             isFamilyAdmin = ['owner', 'admin', 'family-admin', 'co-admin'].includes(role);
         }
 
-        if (actorId && !isAdmin && !isFamilyAdmin && !force) {
+        if (actorId && !isAdmin && !isFamilyAdmin) {
             const err = new Error('Only the event admin can run the gift draw');
             err.status = 403;
             throw err;
         }
 
-        if (event.gift_draw_completed && !force) {
+        if (await isPairingDrawCompleted(event)) {
             const err = new Error('Drawing already completed for this event');
             err.status = 400;
             throw err;
@@ -338,20 +369,7 @@ export const GiftExchangeService = {
         const event = await this.getEventOrThrow(eventId);
         await this.assertGiftExchangeEnabled(event);
 
-        let methods = event.invite_methods;
-        if (typeof methods === 'string') {
-            try { methods = JSON.parse(methods); } catch { methods = {}; }
-        }
-        const wheelWinnerId = methods?.gift_wheel?.winner_user_id || null;
-
-        if (!event.gift_draw_completed) {
-            if (wheelWinnerId) {
-                const wheelRecipient = await this.recipientFromWheelWinner(eventId, wheelWinnerId, userId);
-                if (wheelRecipient) {
-                    await supabase.from('events').update({ gift_draw_completed: true }).eq('id', eventId);
-                    return wheelRecipient;
-                }
-            }
+        if (!(await isPairingDrawCompleted(event))) {
             const err = new Error('Gift draw has not been completed yet');
             err.status = 404;
             throw err;
@@ -371,11 +389,7 @@ export const GiftExchangeService = {
             .maybeSingle();
 
         if (error) throw error;
-        if (!row || !row.recipient) {
-            if (wheelWinnerId) {
-                const wheelRecipient = await this.recipientFromWheelWinner(eventId, wheelWinnerId, userId);
-                if (wheelRecipient) return wheelRecipient;
-            }
+        if (!row?.recipient || row.recipient.id === userId) {
             const err = new Error('No recipient assignment found for you in this exchange');
             err.status = 404;
             throw err;
@@ -399,43 +413,6 @@ export const GiftExchangeService = {
         };
     },
 
-    async recipientFromWheelWinner(eventId, winnerUserId, callerUserId) {
-        const { data: winner, error } = await supabase
-            .from('users')
-            .select('id, first_name, last_name, avatar_url')
-            .eq('id', winnerUserId)
-            .maybeSingle();
-        if (error) throw error;
-        if (!winner) return null;
-
-        const { data: winnerPrefs } = await supabase
-            .from('gift_exchange_participants')
-            .select('preferences')
-            .eq('event_id', eventId)
-            .eq('user_id', winnerUserId)
-            .maybeSingle();
-
-        let giftStatus = 'Not Started';
-        if (callerUserId) {
-            const { data: callerRow } = await supabase
-                .from('gift_exchange_participants')
-                .select('gift_status')
-                .eq('event_id', eventId)
-                .eq('user_id', callerUserId)
-                .maybeSingle();
-            if (callerRow?.gift_status) giftStatus = callerRow.gift_status;
-        }
-
-        return {
-            recipient_id: winner.id,
-            recipient_name: `${winner.first_name || ''} ${winner.last_name || ''}`.trim() || 'Member',
-            recipient_avatar: winner.avatar_url || null,
-            preferences: winnerPrefs?.preferences || null,
-            gift_status: giftStatus,
-            winner_user_id: winner.id
-        };
-    },
-
     async updateGiftStatus({ eventId, userId, status, triggerFeedSummary = false }) {
         const normalized = String(status || '').trim();
         if (!GIFT_STATUSES.includes(normalized)) {
@@ -447,7 +424,7 @@ export const GiftExchangeService = {
         const event = await this.getEventOrThrow(eventId);
         await this.assertGiftExchangeEnabled(event);
 
-        if (!event.gift_draw_completed) {
+        if (!(await isPairingDrawCompleted(event))) {
             const err = new Error('Gift draw has not been completed yet');
             err.status = 400;
             throw err;
@@ -461,7 +438,7 @@ export const GiftExchangeService = {
             })
             .eq('event_id', eventId)
             .eq('user_id', userId)
-            .not('recipient_id', 'is', null)
+            .neq('recipient_id', userId)
             .select('id, event_id, user_id, recipient_id, gift_status, preferences')
             .maybeSingle();
 
@@ -551,36 +528,38 @@ export const GiftExchangeService = {
      * Enrich gift-exchange events with hasJoinedGiftExchange + isDrawCompleted.
      */
     async enrichGiftFlags(events, userId) {
-        if (!events?.length || !userId) return events || [];
+        if (!events?.length) return events || [];
 
         const giftEvents = events.filter((e) => e.include_gift_exchange);
         if (!giftEvents.length) return events;
 
         const ids = giftEvents.map((e) => e.id);
-        const { data: joined, error } = await supabase
-            .from('gift_exchange_participants')
-            .select('event_id')
-            .eq('user_id', userId)
-            .in('event_id', ids);
+        const [legacyDrawIds, { data: joined, error }] = await Promise.all([
+            completedLegacyDrawIds(giftEvents),
+            userId
+                ? supabase.from('gift_exchange_participants')
+                    .select('event_id')
+                    .eq('user_id', userId)
+                    .in('event_id', ids)
+                : { data: [] }
+        ]);
 
         if (error) {
             // Table may not exist until migration is applied
             console.warn('[GiftExchange] enrichGiftFlags:', error.message);
-            return events.map((e) => ({
-                ...e,
-                hasJoinedGiftExchange: false,
-                isDrawCompleted: !!e.gift_draw_completed
-            }));
         }
 
         const joinedSet = new Set((joined || []).map((j) => j.event_id));
 
         return events.map((e) => {
             if (!e.include_gift_exchange) return e;
+            const completed = Boolean(e.gift_draw_completed)
+                && (!hasWheelResult(e) || legacyDrawIds.has(e.id));
             return {
                 ...e,
-                hasJoinedGiftExchange: joinedSet.has(e.id),
-                isDrawCompleted: !!e.gift_draw_completed
+                ...(userId ? { hasJoinedGiftExchange: joinedSet.has(e.id) } : {}),
+                gift_draw_completed: completed,
+                isDrawCompleted: completed
             };
         });
     },
@@ -697,10 +676,7 @@ export const GiftExchangeService = {
             throw err;
         }
 
-        let methods = event.invite_methods;
-        if (typeof methods === 'string') {
-            try { methods = JSON.parse(methods); } catch { methods = {}; }
-        }
+        let methods = getInviteMethods(event);
         if (!methods || typeof methods !== 'object' || Array.isArray(methods)) methods = {};
         const existing = methods.gift_wheel && typeof methods.gift_wheel === 'object'
             ? methods.gift_wheel
@@ -728,7 +704,6 @@ export const GiftExchangeService = {
         const { error: saveErr } = await supabase
             .from('events')
             .update({
-                gift_draw_completed: true,
                 invite_methods: {
                     ...methods,
                     gift_wheel: {
@@ -772,7 +747,7 @@ export const GiftExchangeService = {
         const errors = [];
         for (const ev of due || []) {
             try {
-                await this.draw({ eventId: ev.id, actorId: null, force: true });
+                await this.draw({ eventId: ev.id, actorId: null });
                 ran += 1;
                 console.log(`[GiftExchange] Auto-draw completed for event ${ev.id} (${ev.title})`);
             } catch (err) {
