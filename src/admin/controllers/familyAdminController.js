@@ -2176,19 +2176,35 @@ export const resolveFamilyAdminBranchApproval = async (req, res) => {
                 // Shared logic for creating a new person from proposed_value
                 const {
                     target_person_id, relationship_type, link_existing_id, existing_person_id,
+                    second_parent_id,
                     relationship_to_child, relationship_to_parent, parent_role,
                     relationship_label, relationship_verification_status,
                     ...personData
                 } = request.proposed_value;
                 const linkedPersonId = existing_person_id || link_existing_id;
+                let approvalSecondParent = null;
 
                 if (request.request_type === 'add_parent' || request.request_type === 'add_child') {
                     const { data: targetRow } = await supabase
                         .from('persons')
-                        .select('id, first_name, last_name, full_name, date_of_birth, birth_date, date_of_birth_precision, date_of_birth_approximate, claimed_by, user_id')
+                        .select('id, family_space_id, first_name, last_name, full_name, date_of_birth, birth_date, date_of_birth_precision, date_of_birth_approximate, claimed_by, user_id')
                         .eq('id', target_person_id)
+                        .eq('family_space_id', familySpaceId)
                         .maybeSingle();
                     const targetPerson = await enrichPersonWithAccountDob(targetRow);
+                    if (request.request_type === 'add_child' && second_parent_id) {
+                        if (String(second_parent_id) === String(target_person_id)) {
+                            return res.status(400).json({ error: 'The two parent selections must be different people.' });
+                        }
+                        const { data: secondParentRow } = await supabase
+                            .from('persons')
+                            .select('id, family_space_id, clan_tree_id, date_of_birth, birth_date, date_of_birth_precision, date_of_birth_approximate')
+                            .eq('id', second_parent_id)
+                            .eq('family_space_id', familySpaceId)
+                            .maybeSingle();
+                        if (!secondParentRow) return res.status(400).json({ error: 'Second parent was not found in this family space.' });
+                        approvalSecondParent = await enrichPersonWithAccountDob(secondParentRow);
+                    }
                     try {
                         assertParentChildDob({
                             role: request.request_type === 'add_parent' ? 'parent' : 'child',
@@ -2198,6 +2214,16 @@ export const resolveFamilyAdminBranchApproval = async (req, res) => {
                             newDobApproximate: request.proposed_value?.date_of_birth_approximate || ['year', 'approximate', 'unknown'].includes(request.proposed_value?.date_of_birth_precision),
                             targetDobApproximate: targetPerson?.date_of_birth_approximate || ['year', 'approximate', 'unknown'].includes(targetPerson?.date_of_birth_precision),
                         });
+                        if (approvalSecondParent) {
+                            assertParentChildDob({
+                                role: 'child',
+                                newDobRaw: request.proposed_value?.date_of_birth,
+                                targetPerson: approvalSecondParent,
+                                relationship: relationship_to_parent || 'biological',
+                                newDobApproximate: request.proposed_value?.date_of_birth_approximate || ['year', 'approximate', 'unknown'].includes(request.proposed_value?.date_of_birth_precision),
+                                targetDobApproximate: approvalSecondParent.date_of_birth_approximate || ['year', 'approximate', 'unknown'].includes(approvalSecondParent.date_of_birth_precision),
+                            });
+                        }
                     } catch (dobErr) {
                         return res.status(400).json({ error: dobErr.message, message: dobErr.message });
                     }
@@ -2251,13 +2277,32 @@ export const resolveFamilyAdminBranchApproval = async (req, res) => {
                         }
                     }
 
-                    if (request.request_type === 'add_parent' || request.request_type === 'add_child') {
-                        await assertSafeParentLink(p1, p2, familySpaceId, rType);
-                    }
-
-                    const { error: rError } = await supabase
-                        .from('person_relations')
-                        .insert({
+                    let relationRows;
+                    if (request.request_type === 'add_child' && second_parent_id) {
+                        const parentIds = [target_person_id, second_parent_id];
+                        relationRows = [];
+                        for (const parentId of parentIds) {
+                            try {
+                                await assertSafeParentLink(parentId, newPersonId, familySpaceId, rType);
+                                const parentTreeId = parentId === second_parent_id
+                                    ? (approvalSecondParent?.clan_tree_id || targetPerson?.clan_tree_id)
+                                    : targetPerson?.clan_tree_id;
+                                relationRows.push({
+                                    clan_tree_id: parentTreeId || null,
+                                    person_id_1: parentId,
+                                    person_id_2: newPersonId,
+                                    relation_type: rType,
+                                    ...relationMetadata(relationship_to_parent, 'parent', relationship_label, relationship_verification_status),
+                                });
+                            } catch (linkErr) {
+                                if (!linkedPersonId || linkErr.status !== 409) throw linkErr;
+                            }
+                        }
+                    } else {
+                        if (request.request_type === 'add_parent' || request.request_type === 'add_child') {
+                            await assertSafeParentLink(p1, p2, familySpaceId, rType);
+                        }
+                        relationRows = [{
                             clan_tree_id: targetPerson?.clan_tree_id || null,
                             person_id_1: p1,
                             person_id_2: p2,
@@ -2265,11 +2310,17 @@ export const resolveFamilyAdminBranchApproval = async (req, res) => {
                             ...((request.request_type === 'add_parent' || request.request_type === 'add_child')
                                 ? relationMetadata(request.request_type === 'add_parent' ? relationship_to_child : relationship_to_parent, request.request_type === 'add_parent' ? parent_role : 'parent', relationship_label, relationship_verification_status)
                                 : {})
-                        });
-                    if (rError) throw rError;
+                        }];
+                    }
 
-                    if (targetPerson?.clan_tree_id) {
-                        await supabase.from('persons').update({ clan_tree_id: targetPerson.clan_tree_id }).eq('id', newPersonId);
+                    if (relationRows.length) {
+                        const { error: rError } = await supabase.from('person_relations').insert(relationRows);
+                        if (rError) throw rError;
+                    }
+
+                    const parentTreeId = targetPerson?.clan_tree_id || approvalSecondParent?.clan_tree_id;
+                    if (parentTreeId) {
+                        await supabase.from('persons').update({ clan_tree_id: parentTreeId }).eq('id', newPersonId);
                     }
                 }
                 await logActivity(user.id, `APPROVE_${request.request_type.toUpperCase()}`, 'persons', newPersonId, familySpaceId);

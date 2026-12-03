@@ -458,9 +458,10 @@ export const addParent = async (req, res) => {
  */
 export const addChild = async (req, res) => {
     let createdChildId = null;
+    let createdParentIds = [];
     try {
         const {
-            family_space_id, target_person_id,
+            family_space_id, target_person_id, second_parent_id,
             first_name, last_name, gender, is_alive,
             date_of_birth, place_of_birth, anniversary_date,
             current_location, avatar_url,
@@ -483,8 +484,20 @@ export const addChild = async (req, res) => {
             });
         }
 
+        let secondParent = null;
+        if (second_parent_id) {
+            if (String(second_parent_id) === String(target_person_id)) {
+                return res.status(400).json({ error: 'The two parent selections must be different people.' });
+            }
+            secondParent = await getTargetPerson(second_parent_id, family_space_id);
+            if (!secondParent) {
+                return res.status(404).json({ error: 'Second parent was not found in this family space.' });
+            }
+        }
+
         // Reject an impossible birth date before governance can store the request.
         if (rejectInvalidRelationDob(res, 'child', date_of_birth, targetPerson, relationship_to_parent, date_of_birth_approximate, date_of_birth_precision)) return;
+        if (secondParent && rejectInvalidRelationDob(res, 'child', date_of_birth, secondParent, relationship_to_parent, date_of_birth_approximate, date_of_birth_precision)) return;
 
         // Enforce Governance
         if (branch_id) {
@@ -505,23 +518,41 @@ export const addChild = async (req, res) => {
             if (!existingChild) return res.status(404).json({ error: 'Selected person was not found in this family space.' });
             const relationKind = PARENT_LINKS.has(relationship_to_parent) ? relationship_to_parent : 'biological';
             const relationType = encodeParentRelation(relationKind, 'parent');
-            try {
-                assertParentChildDob({ role: 'child', newDobRaw: existingChild.date_of_birth || existingChild.birth_date, targetPerson, relationship: relationKind, newDobApproximate: existingChild.date_of_birth_approximate || ['year', 'approximate', 'unknown'].includes(existingChild.date_of_birth_precision), targetDobApproximate: targetPerson.date_of_birth_approximate || ['year', 'approximate', 'unknown'].includes(targetPerson.date_of_birth_precision) });
-            } catch (dobErr) {
-                return res.status(dobErr.status || 400).json({ error: dobErr.message, message: dobErr.message });
+            const parents = [targetPerson, ...(secondParent ? [secondParent] : [])];
+            const relationRows = [];
+            for (const parent of parents) {
+                try {
+                    assertParentChildDob({ role: 'child', newDobRaw: existingChild.date_of_birth || existingChild.birth_date, targetPerson: parent, relationship: relationKind, newDobApproximate: existingChild.date_of_birth_approximate || ['year', 'approximate', 'unknown'].includes(existingChild.date_of_birth_precision), targetDobApproximate: parent.date_of_birth_approximate || ['year', 'approximate', 'unknown'].includes(parent.date_of_birth_precision) });
+                } catch (dobErr) {
+                    return res.status(dobErr.status || 400).json({ error: dobErr.message, message: dobErr.message });
+                }
+                try {
+                    await assertSafeParentLink(parent.id, existingChild.id, family_space_id, relationType);
+                    relationRows.push({
+                        clan_tree_id: parent.clan_tree_id || existingChild.clan_tree_id || null,
+                        person_id_1: parent.id,
+                        person_id_2: existingChild.id,
+                        relation_type: relationType,
+                        ...relationMetadata(relationKind, 'parent', relationship_label, relationship_verification_status),
+                    });
+                } catch (linkErr) {
+                    // Linking an existing child to both parents may include one link already present.
+                    if (linkErr.status !== 409) throw linkErr;
+                }
             }
-            await assertSafeParentLink(target_person_id, existingChild.id, family_space_id, relationType);
-            const { error } = await supabase.from('person_relations').insert({
-                clan_tree_id: targetPerson.clan_tree_id || existingChild.clan_tree_id || null,
-                person_id_1: target_person_id,
-                person_id_2: existingChild.id,
-                relation_type: relationType,
-                ...relationMetadata(relationKind, 'parent', relationship_label, relationship_verification_status),
-            });
-            if (error) throw error;
-            if (targetPerson.clan_tree_id && !existingChild.clan_tree_id) await supabase.from('persons').update({ clan_tree_id: targetPerson.clan_tree_id }).eq('id', existingChild.id);
+            if (relationRows.length) {
+                const { error } = await supabase.from('person_relations').insert(relationRows);
+                if (error) throw error;
+            }
+            const parentTreeId = targetPerson.clan_tree_id || secondParent?.clan_tree_id;
+            if (parentTreeId && !existingChild.clan_tree_id) await supabase.from('persons').update({ clan_tree_id: parentTreeId }).eq('id', existingChild.id);
             await logActivity(user.id, 'LINK_EXISTING_CHILD', 'persons', existingChild.id, family_space_id);
-            return res.status(200).json({ ...existingChild, relationship_added: true });
+            return res.status(200).json({
+                ...existingChild,
+                relationship_added: relationRows.length > 0,
+                parent_ids: parents.map((parent) => parent.id),
+                relationship_kind: relationKind,
+            });
         }
 
         // 1. Create the Child Person
@@ -556,24 +587,26 @@ export const addChild = async (req, res) => {
         if (cError) throw cError;
         createdChildId = child.id;
 
-        // 2. Add Relationship: Target (Parent) -> Child
+        // 2. Add a parent -> child edge for each selected parent.
         const childRelationKind = PARENT_LINKS.has(relationship_to_parent) ? relationship_to_parent : 'biological';
         const childRelationType = encodeParentRelation(childRelationKind, 'parent');
-        await assertSafeParentLink(target_person_id, child.id, family_space_id, childRelationType);
-        const { error: rError } = await supabase
-            .from('person_relations')
-            .insert({
-                clan_tree_id: targetPerson.clan_tree_id || null,
-                person_id_1: target_person_id, // Source is Parent
-                person_id_2: child.id, // Target is Child
-                relation_type: childRelationType,
-                ...relationMetadata(childRelationKind, 'parent', relationship_label, relationship_verification_status)
-            });
+        const parents = [targetPerson, ...(secondParent ? [secondParent] : [])];
+        createdParentIds = parents.map((parent) => parent.id);
+        for (const parent of parents) await assertSafeParentLink(parent.id, child.id, family_space_id, childRelationType);
+        const relationRows = parents.map((parent) => ({
+            clan_tree_id: parent.clan_tree_id || targetPerson.clan_tree_id || null,
+            person_id_1: parent.id,
+            person_id_2: child.id,
+            relation_type: childRelationType,
+            ...relationMetadata(childRelationKind, 'parent', relationship_label, relationship_verification_status),
+        }));
+        const { error: rError } = await supabase.from('person_relations').insert(relationRows);
         if (rError) throw rError;
 
         // Sync child to the same tree
-        if (targetPerson.clan_tree_id) {
-            await supabase.from('persons').update({ clan_tree_id: targetPerson.clan_tree_id }).eq('id', child.id);
+        const parentTreeId = targetPerson.clan_tree_id || secondParent?.clan_tree_id;
+        if (parentTreeId) {
+            await supabase.from('persons').update({ clan_tree_id: parentTreeId }).eq('id', child.id);
         }
 
         await logActivity(user.id, 'ADD_CHILD', 'persons', child.id, family_space_id);
@@ -587,9 +620,17 @@ export const addChild = async (req, res) => {
             personId: child.id,
             relationshipLabel: 'child',
         });
-        res.status(201).json({ ...child, invite_email_sent: Boolean(invite?.sent) });
+        res.status(201).json({
+            ...child,
+            invite_email_sent: Boolean(invite?.sent),
+            parent_ids: parents.map((parent) => parent.id),
+            relationship_kind: childRelationKind,
+        });
     } catch (err) {
         if (createdChildId) {
+            if (createdParentIds.length) {
+                await supabase.from('person_relations').delete().eq('person_id_2', createdChildId).in('person_id_1', createdParentIds);
+            }
             await supabase.from('persons').delete().eq('id', createdChildId);
         }
         res.status(500).json({ error: err.message });
