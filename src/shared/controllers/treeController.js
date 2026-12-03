@@ -1403,7 +1403,7 @@ const removePersonRecord = async (personRow) => {
 const loadFamilyTreeGraph = async (familySpaceId, currentUserId = null) => {
     const { data: persons, error: personsErr } = await supabase
         .from('persons')
-        .select('id, claimed_by, role, status, clan_tree_id')
+        .select('id, full_name, first_name, last_name, claimed_by, role, status, clan_tree_id')
         .eq('family_space_id', familySpaceId);
     if (personsErr) throw personsErr;
 
@@ -1461,6 +1461,111 @@ const loadFamilyTreeGraph = async (familySpaceId, currentUserId = null) => {
     };
 };
 
+const getPersonRemovalPlan = async ({ personId, familySpaceId, userId, familyRole }) => {
+    const { data: foundPerson, error: personError } = await supabase
+        .from('persons')
+        .select('id, family_space_id, full_name, first_name, last_name, claimed_by, status')
+        .eq('id', personId)
+        .eq('family_space_id', familySpaceId)
+        .maybeSingle();
+    if (personError) throw personError;
+
+    let person = foundPerson;
+    let isMembershipPlaceholder = false;
+    if (!person) {
+        const { data: membership, error: membershipError } = await supabase
+            .from('family_memberships')
+            .select('user_id')
+            .eq('family_space_id', familySpaceId)
+            .eq('user_id', personId)
+            .maybeSingle();
+        if (membershipError) throw membershipError;
+
+        if (membership?.user_id) {
+            const { data: profile, error: profileError } = await supabase
+                .from('users')
+                .select('first_name, last_name, email')
+                .eq('id', membership.user_id)
+                .maybeSingle();
+            if (profileError) throw profileError;
+            person = {
+                id: membership.user_id,
+                family_space_id: familySpaceId,
+                full_name: [profile?.first_name, profile?.last_name].filter(Boolean).join(' ').trim() || profile?.email || 'Family member',
+                claimed_by: membership.user_id,
+                status: 'active',
+            };
+            isMembershipPlaceholder = true;
+        }
+    }
+
+    if (!person || person.status === 'deleted') throw Object.assign(new Error('Person not found in this family tree'), { status: 404 });
+
+    const adminRoles = new Set(['owner', 'admin', 'co-admin', 'family-admin', 'super_admin', 'super-admin']);
+    if (person.claimed_by && !adminRoles.has(familyRole)) {
+        throw Object.assign(new Error('This profile is linked to a member account. Only a family admin can remove it from the tree.'), { status: 403 });
+    }
+
+    if (isMembershipPlaceholder) {
+        return {
+            person,
+            isMembershipPlaceholder,
+            disconnectedIds: [],
+            disconnectedPeople: [],
+            disconnectedRows: [],
+            confirmedPersonIds: [String(person.id)],
+        };
+    }
+
+    const graph = await loadFamilyTreeGraph(familySpaceId, userId);
+    const disconnectedIds = collectDisconnectedPersonIds({
+        personIds: graph.personIds,
+        relations: graph.relations,
+        removedPersonId: personId,
+        anchorPersonIds: graph.anchorPersonIds,
+    });
+    const disconnectedIdSet = new Set(disconnectedIds.map(String));
+    const disconnectedPeople = graph.activePersons
+        .filter((entry) => disconnectedIdSet.has(String(entry.id)))
+        .map((entry) => ({
+            id: String(entry.id),
+            name: entry.full_name || [entry.first_name, entry.last_name].filter(Boolean).join(' ').trim() || 'Family member',
+        }));
+    const disconnectedRows = graph.activePersons.filter((entry) => disconnectedIdSet.has(String(entry.id)));
+
+    return {
+        person,
+        isMembershipPlaceholder,
+        disconnectedIds,
+        disconnectedPeople,
+        disconnectedRows,
+        confirmedPersonIds: [String(person.id), ...disconnectedPeople.map((entry) => entry.id)],
+    };
+};
+
+const serializePersonRemovalPlan = (plan) => ({
+    person: {
+        id: String(plan.person.id),
+        name: plan.person.full_name || [plan.person.first_name, plan.person.last_name].filter(Boolean).join(' ').trim() || 'Family member',
+    },
+    also_removed: plan.disconnectedPeople,
+    confirmed_person_ids: plan.confirmedPersonIds,
+    removal_type: plan.isMembershipPlaceholder ? 'hide_tree_node' : (plan.person.claimed_by ? 'soft_hide_profile' : 'permanent_remove'),
+    undo_available: false,
+});
+
+export const previewDeletePerson = async (req, res) => {
+    try {
+        const personId = req.params.person_id;
+        const familySpaceId = req.query?.family_space_id;
+        if (!familySpaceId || !personId) return res.status(400).json({ error: 'family_space_id is required' });
+        const plan = await getPersonRemovalPlan({ personId, familySpaceId, userId: req.user?.id, familyRole: req.familyRole });
+        res.json(serializePersonRemovalPlan(plan));
+    } catch (error) {
+        res.status(error.status || 500).json({ error: error.message || 'Could not preview removal' });
+    }
+};
+
 /**
  * Remove a person from the family tree (wrong add / cleanup).
  * Also drops any branch that is no longer connected to the main family tree.
@@ -1471,65 +1576,24 @@ export const deletePerson = async (req, res) => {
         const { person_id: personId } = req.params;
         const familySpaceId = req.body?.family_space_id || req.query?.family_space_id;
         const { user, familyRole } = req;
-        let isMembershipPlaceholder = false;
 
         if (!familySpaceId || !personId) {
             return res.status(400).json({ error: 'family_space_id is required' });
         }
+        const plan = await getPersonRemovalPlan({ personId, familySpaceId, userId: user?.id, familyRole });
+        const { person, isMembershipPlaceholder, disconnectedIds, disconnectedRows } = plan;
 
-        const { data: foundPerson, error: personErr } = await supabase
-            .from('persons')
-            .select('id, family_space_id, full_name, first_name, last_name, claimed_by, status')
-            .eq('id', personId)
-            .eq('family_space_id', familySpaceId)
-            .maybeSingle();
-
-        if (personErr) throw personErr;
-        let person = foundPerson;
-        if (!person) {
-            // getTreeData synthesizes tree nodes for family memberships that do not
-            // yet have a persons row. Such an orphan can be removed from the tree
-            // without removing the user's family membership or account.
-            const { data: membership, error: membershipErr } = await supabase
-                .from('family_memberships')
-                .select('user_id')
-                .eq('family_space_id', familySpaceId)
-                .eq('user_id', personId)
-                .maybeSingle();
-            if (membershipErr) throw membershipErr;
-
-            if (membership?.user_id) {
-                const { data: profile, error: profileErr } = await supabase
-                    .from('users')
-                    .select('first_name, last_name, email')
-                    .eq('id', membership.user_id)
-                    .maybeSingle();
-                if (profileErr) throw profileErr;
-                const fullName = [profile?.first_name, profile?.last_name]
-                    .filter(Boolean)
-                    .join(' ')
-                    .trim() || profile?.email || 'Family member';
-
-                person = {
-                    id: membership.user_id,
-                    family_space_id: familySpaceId,
-                    full_name: fullName,
-                    claimed_by: membership.user_id,
-                    status: 'active',
-                };
-                isMembershipPlaceholder = true;
+        // Modern clients bind confirmation to the exact preview. If the family
+        // graph changed while the dialog was open, ask them to review the new list.
+        if (Array.isArray(req.body?.confirmed_person_ids)) {
+            const confirmed = [...new Set(req.body.confirmed_person_ids.map(String))].sort();
+            const current = [...new Set(plan.confirmedPersonIds.map(String))].sort();
+            if (confirmed.length !== current.length || confirmed.some((id, index) => id !== current[index])) {
+                return res.status(409).json({
+                    error: 'The family tree changed since you reviewed this removal. Please review the updated list.',
+                    removal_preview: serializePersonRemovalPlan(plan),
+                });
             }
-        }
-
-        if (!person || person.status === 'deleted') {
-            return res.status(404).json({ error: 'Person not found in this family tree' });
-        }
-
-        const adminRoles = new Set(['owner', 'admin', 'co-admin', 'family-admin', 'super_admin', 'super-admin']);
-        if (person.claimed_by && !adminRoles.has(familyRole)) {
-            return res.status(403).json({
-                error: 'This profile is linked to a member account. Only a family admin can remove it from the tree.'
-            });
         }
 
         const governance = await handleAdminControlledPending(
@@ -1560,46 +1624,54 @@ export const deletePerson = async (req, res) => {
                 });
             if (markerErr) throw markerErr;
 
-            await logActivity(user.id, 'DELETE_PERSON', 'persons', personId, familySpaceId);
+            await logActivity(user.id, 'DELETE_PERSON', 'persons', personId, null, {
+                family_space_id: familySpaceId,
+                removal_type: 'hide_tree_node',
+                removed_person_ids: plan.confirmedPersonIds,
+                removed_people: [{ id: String(person.id), name: person.full_name }],
+                cascaded_person_ids: [],
+            });
             return res.json({
                 message: 'Person removed from the family tree',
                 id: personId,
                 removed_disconnected_ids: [],
+                removed_disconnected_people: [],
             });
         }
 
-        const graph = await loadFamilyTreeGraph(familySpaceId, user?.id);
-        const disconnectedIds = collectDisconnectedPersonIds({
-            personIds: graph.personIds,
-            relations: graph.relations,
-            removedPersonId: personId,
-            anchorPersonIds: graph.anchorPersonIds
-        });
         console.log('[DELETE_PERSON] prune', {
             personId,
             familySpaceId,
-            relationCount: graph.relations.length,
-            anchors: graph.anchorPersonIds,
             disconnectedIds
         });
 
         await deleteRelationsForPerson(personId);
         await removePersonRecord(person);
 
-        const extraRows = graph.activePersons.filter((p) => disconnectedIds.includes(p.id));
-        for (const extra of extraRows) {
+        for (const extra of disconnectedRows) {
             await deleteRelationsForPerson(extra.id);
             await removePersonRecord(extra);
         }
 
-        await logActivity(user.id, 'DELETE_PERSON', 'persons', personId, familySpaceId);
+        const removedPeople = [
+            { id: String(person.id), name: person.full_name || [person.first_name, person.last_name].filter(Boolean).join(' ').trim() || 'Family member' },
+            ...plan.disconnectedPeople,
+        ];
+        await logActivity(user.id, 'DELETE_PERSON', 'persons', personId, null, {
+            family_space_id: familySpaceId,
+            removal_type: plan.person.claimed_by ? 'soft_hide_profile' : 'permanent_remove',
+            removed_person_ids: plan.confirmedPersonIds,
+            removed_people: removedPeople,
+            cascaded_person_ids: disconnectedIds.map(String),
+        });
         res.json({
             message: 'Person removed from the family tree',
             id: personId,
-            removed_disconnected_ids: disconnectedIds
+            removed_disconnected_ids: disconnectedIds,
+            removed_disconnected_people: plan.disconnectedPeople,
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };
 

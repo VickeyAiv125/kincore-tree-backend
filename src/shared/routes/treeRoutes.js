@@ -9,6 +9,7 @@ import {
     deleteParentRelationship,
     addFamilyMember,
     updatePerson,
+    previewDeletePerson,
     deletePerson,
     getTreeWebviewUrl
 } from '../controllers/treeController.js';
@@ -46,6 +47,7 @@ router.patch('/relationship/:relationship_id', authMiddleware, requireFamilyRole
 router.delete('/relationship/:relationship_id', authMiddleware, requireFamilyRole('family_space_id', ['owner', 'admin', 'branch-admin', 'editor', 'member']), deleteParentRelationship);
 router.post('/add-member', authMiddleware, requireFamilyRole('family_space_id', ['owner', 'admin', 'branch-admin', 'editor', 'member']), addFamilyMember);
 router.patch('/person/:person_id', authMiddleware, requireFamilyRole('family_space_id', ['owner', 'admin', 'branch-admin', 'editor', 'member']), updatePerson);
+router.get('/person/:person_id/removal-preview', authMiddleware, requireFamilyRole('family_space_id', ['owner', 'admin', 'branch-admin', 'editor', 'member']), previewDeletePerson);
 router.delete('/person/:person_id', authMiddleware, requireFamilyRole('family_space_id', ['owner', 'admin', 'branch-admin', 'editor', 'member']), deletePerson);
 
 // Search is available to all members
