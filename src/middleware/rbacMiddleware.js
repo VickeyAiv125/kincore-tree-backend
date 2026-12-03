@@ -99,7 +99,7 @@ export const requireFamilyRole = (familyIdParam, allowedRoles) => {
             if (!isUuid || familySpaceId === 'DEFAULT_FAMILY_ID' || familySpaceId === 'null' || familySpaceId === 'undefined') {
                 const { data: mySpaces } = await supabase
                     .from('family_memberships')
-                    .select('family_space_id, role')
+                    .select('family_space_id, role, branch_id')
                     .eq('user_id', user.id);
 
                 if (mySpaces?.length > 0) {
@@ -129,7 +129,7 @@ export const requireFamilyRole = (familyIdParam, allowedRoles) => {
 
             const { data: membership, error } = await supabase
                 .from('family_memberships')
-                .select('role')
+                .select('role, branch_id')
                 .eq('family_space_id', familySpaceId)
                 .eq('user_id', user.id)
                 .maybeSingle(); // Changed from .single() to avoid error throw if missing
@@ -153,6 +153,7 @@ export const requireFamilyRole = (familyIdParam, allowedRoles) => {
 
             req.familyRole = normalizedMembershipRole;
             req.familySpaceId = familySpaceId;
+            req.familyBranchId = membership.branch_id || null;
             next();
         } catch (err) {
             console.error('>>> [RBAC_CRASH] Error in requireFamilyRole:', err);

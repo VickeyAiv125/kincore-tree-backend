@@ -75,6 +75,21 @@ export const getUserRequests = async (req, res) => {
             } else if (r.request_type === 'join_family' || r.request_type === 'add_member') {
                 title = 'Branch Request';
                 changeDiff = 'Requested to add or join this branch';
+            } else if (r.request_type === 'add_child') {
+                title = 'Add Child Request';
+                changeDiff = 'Requested to add a child to the family tree';
+            } else if (r.request_type === 'add_parent') {
+                title = 'Add Parent Request';
+                changeDiff = 'Requested to add a parent to the family tree';
+            } else if (r.request_type === 'add_family_member') {
+                title = 'Add Family Member Request';
+                changeDiff = 'Requested to add a family member to the tree';
+            } else if (r.request_type === 'update_parent_relationship') {
+                title = 'Relationship Change Request';
+                changeDiff = `Requested relationship type: ${r.proposed_value?.relationship_kind || 'updated'}`;
+            } else if (r.request_type === 'delete_parent_relationship') {
+                title = 'Remove Relationship Request';
+                changeDiff = 'Requested to remove a relationship link; person profiles remain';
             }
 
             return {

@@ -10,6 +10,10 @@ import { recordRewardSubmission } from '../../services/rewardSubmissionService.j
 const PARENT_ROLES = new Set(['father', 'mother', 'parent']);
 const PARENT_LINKS = new Set(['biological', 'adoptive', 'step-parent', 'foster', 'guardian', 'godparent', 'other', 'unknown']);
 const CLAIMED_PROFILE_MANAGER_ROLES = new Set(['owner', 'family-admin', 'co-admin', 'super-admin']);
+const RELATIONSHIP_APPROVAL_TYPES = new Set([
+    'add_parent', 'add_child', 'add_family_member',
+    'update_parent_relationship', 'delete_parent_relationship'
+]);
 
 const canManageClaimedProfiles = (role) =>
     CLAIMED_PROFILE_MANAGER_ROLES.has(normalizeFamilyRole(role));
@@ -127,8 +131,38 @@ async function handleAdminControlledPending(user, familyRole, family_space_id, r
         mode = rawVal;
     }
 
-    const isFamilyAdmin = ['owner', 'admin', 'co-admin', 'super_admin'].includes(familyRole);
-    const isCouncil = ['council'].includes(familyRole);
+    const normalizedRole = normalizeFamilyRole(familyRole);
+    const isFamilyAdmin = ['owner', 'family-admin', 'co-admin', 'super-admin'].includes(normalizedRole);
+    const isCouncil = ['council', 'council-admin', 'editor'].includes(String(familyRole || '').toLowerCase())
+        || normalizedRole === 'editor';
+
+    const insertApprovalRequest = async (status, reason) => {
+        let branchId = proposed_value?.branch_id || null;
+        const targetPersonId = proposed_value?.target_person_id || proposed_value?.person_id || null;
+        if (!branchId && targetPersonId) {
+            const { data: targetPerson, error: targetPersonError } = await supabase
+                .from('persons')
+                .select('branch_id')
+                .eq('id', targetPersonId)
+                .eq('family_space_id', family_space_id)
+                .maybeSingle();
+            if (targetPersonError) throw targetPersonError;
+            branchId = targetPerson?.branch_id || null;
+        }
+        const { data, error } = await supabase.from('branch_edit_requests').insert({
+            family_space_id,
+            branch_id: branchId,
+            target_person_id: targetPersonId,
+            requested_by: user.id,
+            request_type,
+            proposed_value,
+            current_value,
+            status,
+            reason,
+        }).select('id').single();
+        if (error) throw error;
+        return data;
+    };
 
     if (mode === 'locked_preservation') {
         if (!isFamilyAdmin) {
@@ -139,32 +173,23 @@ async function handleAdminControlledPending(user, familyRole, family_space_id, r
 
     if (mode === 'council_governed') {
         if (!isCouncil && familyRole !== 'super_admin') {
-            await supabase.from('branch_edit_requests').insert({
-                family_space_id,
-                requested_by: user.id,
-                request_type,
-                proposed_value,
-                current_value,
-                status: 'pending_council',
-                reason: `Auto-intercepted for Council approval.`
-            });
-            return { intercepted: true, target: 'Family Council' };
+            const request = await insertApprovalRequest('pending_council', 'Auto-intercepted for Council approval.');
+            return { intercepted: true, target: 'Family Council', requestId: request.id };
         }
         return false;
     }
 
+    // Profile relationship changes require review even when the family has
+    // selected open collaboration. Family admins can still apply them directly.
+    if (RELATIONSHIP_APPROVAL_TYPES.has(request_type) && !isFamilyAdmin) {
+        const request = await insertApprovalRequest('pending', 'Submitted for Family Admin approval.');
+        return { intercepted: true, target: 'Family Admin', requestId: request.id };
+    }
+
     if (mode === 'admin_controlled') {
         if (!isFamilyAdmin) {
-            await supabase.from('branch_edit_requests').insert({
-                family_space_id,
-                requested_by: user.id,
-                request_type,
-                proposed_value,
-                current_value,
-                status: 'pending',
-                reason: `Auto-intercepted for Family Admin approval.`
-            });
-            return { intercepted: true, target: 'Family Admin' };
+            const request = await insertApprovalRequest('pending', 'Auto-intercepted for Family Admin approval.');
+            return { intercepted: true, target: 'Family Admin', requestId: request.id };
         }
         return false;
     }
@@ -358,7 +383,7 @@ export const addParent = async (req, res) => {
             return res.status(400).json({ error: governance.message, message: governance.message });
         }
         if (governance?.intercepted) {
-            return res.status(202).json({ message: `Request sent to ${governance.target} for approval.` });
+            return res.status(202).json({ request_pending: true, request_id: governance.requestId, message: `Request sent to ${governance.target} for approval.` });
         }
 
         if (existing_person_id) {
@@ -510,7 +535,7 @@ export const addChild = async (req, res) => {
             return res.status(400).json({ error: governance.message, message: governance.message });
         }
         if (governance?.intercepted) {
-            return res.status(202).json({ message: `Request sent to ${governance.target} for approval.` });
+            return res.status(202).json({ request_pending: true, request_id: governance.requestId, message: `Request sent to ${governance.target} for approval.` });
         }
 
         if (existing_person_id) {
@@ -674,6 +699,25 @@ export const updateParentRelationship = async (req, res) => {
         if ((people || []).length !== 2 || people.some((person) => person.family_space_id !== family_space_id)) {
             return res.status(404).json({ error: 'Relationship does not belong to this family space.' });
         }
+        const governance = await handleAdminControlledPending(
+            req.user,
+            req.familyRole,
+            family_space_id,
+            'update_parent_relationship',
+            {
+                relationship_id,
+                relationship_source: legacy ? 'person_relationships' : 'person_relations',
+                relationship_kind,
+                relationship_role: parentRole,
+                relationship_label: relationship_label || null,
+                target_person_id: relation[childColumn],
+            },
+            relation
+        );
+        if (governance?.blocked) return res.status(400).json({ error: governance.message, message: governance.message });
+        if (governance?.intercepted) {
+            return res.status(202).json({ request_pending: true, request_id: governance.requestId, message: `Request sent to ${governance.target} for approval.` });
+        }
         const { data: updated, error: updateError } = await supabase.from(table).update({
             [typeColumn]: nextType,
             ...relationMetadata(relationship_kind, parentRole, relationship_label, relation.verification_status),
@@ -707,6 +751,22 @@ export const deleteParentRelationship = async (req, res) => {
         if (peopleError) throw peopleError;
         if ((people || []).length !== 2 || people.some((person) => person.family_space_id !== familySpaceId)) {
             return res.status(404).json({ error: 'Relationship does not belong to this family space.' });
+        }
+        const governance = await handleAdminControlledPending(
+            req.user,
+            req.familyRole,
+            familySpaceId,
+            'delete_parent_relationship',
+            {
+                relationship_id,
+                relationship_source: legacy ? 'person_relationships' : 'person_relations',
+                target_person_id: relation[childColumn],
+            },
+            relation
+        );
+        if (governance?.blocked) return res.status(400).json({ error: governance.message, message: governance.message });
+        if (governance?.intercepted) {
+            return res.status(202).json({ request_pending: true, request_id: governance.requestId, message: `Request sent to ${governance.target} for approval.` });
         }
         const { error: deleteError } = await supabase.from(table).delete().eq('id', relationship_id);
         if (deleteError) throw deleteError;
@@ -743,7 +803,7 @@ export const addFamilyMember = async (req, res) => {
             return res.status(400).json({ error: governance.message, message: governance.message });
         }
         if (governance?.intercepted) {
-            return res.status(202).json({ message: `Request sent to ${governance.target} for approval.` });
+            return res.status(202).json({ request_pending: true, request_id: governance.requestId, message: `Request sent to ${governance.target} for approval.` });
         }
 
         if (!family_space_id || (!link_existing_id && !first_name)) {

@@ -15,7 +15,7 @@ const COMPANY_LINK_FIELDS = [
 
 const PROFILE_PRIVACY_FIELDS = [
     'full_name', 'avatar_url', 'bio', 'date_of_birth', 'place_of_birth',
-    'occupation', 'company_name', 'website', 'linkedin', 'instagram', 'facebook', 'other_link'
+    'occupation', 'company_name', 'website', 'linkedin', 'instagram', 'facebook', 'other_link', 'timeline'
 ];
 const PROFILE_VISIBILITIES = ['public', 'family', 'close_relatives', 'lineage', 'admin', 'private'];
 const ADMIN_ROLES = ['owner', 'admin', 'family-admin', 'family admin', 'co-admin', 'co admin', 'branch-admin', 'branch admin'];
@@ -389,6 +389,29 @@ export const getProfile = async (req, res) => {
                         start_date: e.start_date
                     });
                 }
+
+                const { data: profileTimelineEntries, error: timelineError } = await supabase
+                    .from('profile_timeline_entries')
+                    .select('id, event_type, start_date, end_date, description, attachments')
+                    .eq('family_space_id', spaceId)
+                    .eq('user_id', targetUserId)
+                    .is('deleted_at', null)
+                    .order('start_date', { ascending: true });
+                if (timelineError) throw timelineError;
+
+                for (const entry of profileTimelineEntries || []) {
+                    timelineEvents.push({
+                        id: entry.id,
+                        year: entry.start_date ? new Date(entry.start_date).getFullYear() : 'Unknown',
+                        title: entry.event_type,
+                        event_type: entry.event_type,
+                        description: entry.description,
+                        start_date: entry.start_date,
+                        end_date: entry.end_date,
+                        attachments: entry.attachments || [],
+                        source: 'profile_timeline',
+                    });
+                }
             }
 
             if (personRow) {
@@ -445,6 +468,7 @@ export const getProfile = async (req, res) => {
         );
         const visibleDateOfBirth = canViewField('date_of_birth') ? dateOfBirth : null;
         const visiblePlaceOfBirth = canViewField('place_of_birth') ? placeOfBirth : null;
+        const canViewTimeline = canViewField('timeline');
         const visibleEvents = events.filter((event) => {
             if (event.id === `birth-${targetPersonId}`) {
                 return canViewField('date_of_birth');
@@ -492,7 +516,7 @@ export const getProfile = async (req, res) => {
                 claimed_by: r.claimed_by || null,
                 user_id: r.claimed_by || null
             })),
-            key_life_events: hidePrivate ? [] : visibleEvents
+            key_life_events: hidePrivate || !canViewTimeline ? [] : visibleEvents
         });
     } catch (err) {
         console.error('[getProfile] Error:', err);

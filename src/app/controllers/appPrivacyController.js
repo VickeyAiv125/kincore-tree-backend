@@ -2,7 +2,7 @@ import { supabase } from '../../config/supabaseClient.js';
 
 const PROFILE_FIELDS = [
     'full_name', 'avatar_url', 'bio', 'date_of_birth', 'place_of_birth',
-    'occupation', 'company_name', 'website', 'linkedin', 'instagram', 'facebook', 'other_link'
+    'occupation', 'company_name', 'website', 'linkedin', 'instagram', 'facebook', 'other_link', 'timeline'
 ];
 const VISIBILITY_OPTIONS = ['public', 'family', 'close_relatives', 'lineage', 'admin', 'private'];
 const normalizeFieldVisibility = (value, fallback = 'family') => Object.fromEntries(
@@ -54,8 +54,10 @@ export const updateAppPrivacy = async (req, res) => {
         if (hasFieldVisibility && (!fieldVisibility || typeof fieldVisibility !== 'object' || Array.isArray(fieldVisibility))) {
             return res.status(400).json({ error: 'field_visibility must be an object' });
         }
-        if (hasFieldVisibility && PROFILE_FIELDS.some((field) => !VISIBILITY_OPTIONS.includes(fieldVisibility[field]))) {
-            return res.status(400).json({ error: 'Every profile field must have a valid visibility option' });
+        if (hasFieldVisibility && Object.entries(fieldVisibility).some(([field, value]) =>
+            PROFILE_FIELDS.includes(field) && !VISIBILITY_OPTIONS.includes(value)
+        )) {
+            return res.status(400).json({ error: 'Every supplied profile field must have a valid visibility option' });
         }
 
         const update = {

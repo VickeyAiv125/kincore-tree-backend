@@ -2141,7 +2141,33 @@ export const getFamilyAdminBranchApprovals = async (req, res) => {
         const { data, error } = await query.order('created_at', { ascending: false });
 
         if (error) throw error;
-        res.json(data);
+        const requests = data || [];
+        const personIds = [...new Set(requests.flatMap((request) => {
+            const current = request.current_value || {};
+            return [
+                request.target_person_id,
+                current.person_id,
+                current.related_person_id,
+                current.person_id_1,
+                current.person_id_2,
+            ].filter(Boolean).map(String);
+        }))];
+        let peopleById = new Map();
+        if (personIds.length) {
+            const { data: people, error: peopleError } = await supabase
+                .from('persons')
+                .select('id, first_name, last_name, full_name')
+                .in('id', personIds);
+            if (peopleError) throw peopleError;
+            peopleById = new Map((people || []).map((person) => [String(person.id), person]));
+        }
+        res.json(requests.map((request) => {
+            const current = request.current_value || {};
+            const ids = [current.person_id || current.person_id_1, current.related_person_id || current.person_id_2]
+                .filter(Boolean).map(String);
+            if (!ids.length && request.target_person_id) ids.push(String(request.target_person_id));
+            return { ...request, involved_people: [...new Set(ids)].map((id) => peopleById.get(id)).filter(Boolean) };
+        }));
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -2161,10 +2187,93 @@ export const resolveFamilyAdminBranchApproval = async (req, res) => {
             .single();
 
         if (reqError) throw reqError;
-        if (request.status !== 'pending') return res.status(400).json({ error: 'Request is already ' + request.status });
+
+        const familyRole = String(req.familyRole || '').toLowerCase();
+        const adminRole = String(req.adminRole || '').toLowerCase();
+        const canReviewFamilyRequest = ['owner', 'admin', 'family-admin', 'co-admin', 'branch-admin'].includes(familyRole);
+        const canReviewCouncilRequest = familyRole === 'editor' || ['council', 'super_admin', 'superadmin'].includes(adminRole);
+        if (request.status === 'pending' && !canReviewFamilyRequest) {
+            return res.status(403).json({ error: 'Only a Family Admin or Branch Admin can review this request.' });
+        }
+        if (request.status === 'pending' && familyRole === 'branch-admin'
+            && (!req.familyBranchId || request.branch_id !== req.familyBranchId)) {
+            return res.status(403).json({ error: 'Branch Admins can only review requests for their assigned branch. Ask a Family Admin to review this request.' });
+        }
+        if (request.status === 'pending_council' && !canReviewCouncilRequest && !canReviewFamilyRequest) {
+            return res.status(403).json({ error: 'Only a Council reviewer or Family Admin can review this request.' });
+        }
+        if (!['pending', 'pending_council'].includes(request.status)) {
+            return res.status(400).json({ error: 'Request is already ' + request.status });
+        }
 
         if (action === 'approved') {
-            if (request.request_type === 'edit_member') {
+            if (['update_parent_relationship', 'delete_parent_relationship'].includes(request.request_type)) {
+                const proposal = request.proposed_value || {};
+                const legacy = proposal.relationship_source === 'person_relationships';
+                const table = legacy ? 'person_relationships' : 'person_relations';
+                const parentColumn = legacy ? 'person_id' : 'person_id_1';
+                const childColumn = legacy ? 'related_person_id' : 'person_id_2';
+                const typeColumn = legacy ? 'relationship_type' : 'relation_type';
+                const { data: relation, error: relationError } = await supabase
+                    .from(table)
+                    .select('*')
+                    .eq('id', proposal.relationship_id)
+                    .maybeSingle();
+                if (relationError) throw relationError;
+                if (!relation) throw new Error('The relationship no longer exists.');
+                if (request.current_value && (
+                    request.current_value[parentColumn] !== relation[parentColumn]
+                    || request.current_value[childColumn] !== relation[childColumn]
+                )) {
+                    throw new Error('The relationship changed after this request was submitted. Please submit a new request.');
+                }
+
+                const { data: people, error: peopleError } = await supabase
+                    .from('persons')
+                    .select('id, family_space_id')
+                    .in('id', [relation[parentColumn], relation[childColumn]]);
+                if (peopleError) throw peopleError;
+                if ((people || []).length !== 2 || people.some((person) => person.family_space_id !== familySpaceId)) {
+                    throw new Error('The relationship no longer belongs to this family space.');
+                }
+
+                if (request.request_type === 'delete_parent_relationship') {
+                    const { error: deleteError } = await supabase.from(table).delete().eq('id', relation.id);
+                    if (deleteError) throw deleteError;
+                    await logActivity(user.id, 'APPROVE_PARENT_RELATIONSHIP_REMOVAL', table, relation.id, familySpaceId);
+                } else {
+                    const relationshipKind = proposal.relationship_kind;
+                    const parentRole = proposal.relationship_role || 'parent';
+                    const nextType = encodeParentRelation(relationshipKind, parentRole);
+                    const { data: duplicates, error: duplicateError } = await supabase
+                        .from(table)
+                        .select(`id, ${typeColumn}`)
+                        .eq(parentColumn, relation[parentColumn])
+                        .eq(childColumn, relation[childColumn])
+                        .neq('id', relation.id);
+                    if (duplicateError) throw duplicateError;
+                    if ((duplicates || []).some((row) => {
+                        const existingType = String(row[typeColumn] || '').toLowerCase();
+                        return (existingType === 'parent' || existingType.startsWith('parent:'))
+                            && (existingType.split(':')[1] || 'biological') === relationshipKind;
+                    })) {
+                        throw new Error('This relationship type already exists for these people.');
+                    }
+
+                    const updates = { [typeColumn]: nextType };
+                    if (!legacy) {
+                        Object.assign(updates, relationMetadata(
+                            relationshipKind,
+                            parentRole,
+                            proposal.relationship_label,
+                            relation.verification_status
+                        ));
+                    }
+                    const { error: updateError } = await supabase.from(table).update(updates).eq('id', relation.id);
+                    if (updateError) throw updateError;
+                    await logActivity(user.id, 'APPROVE_PARENT_RELATIONSHIP_UPDATE', table, relation.id, familySpaceId);
+                }
+            } else if (request.request_type === 'edit_member') {
                 const { id: personId, fatherId, motherId, spouseId, childrenIds, branch_id, family_space_id, created_at, updated_at, claimed_by, ...personUpdates } = request.proposed_value;
                 const { error: updateError } = await supabase
                     .from('persons')

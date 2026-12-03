@@ -47,6 +47,7 @@ import {
 } from '../controllers/familyAdminController.js';
 import { authMiddleware } from '../../middleware/authMiddleware.js';
 import { requireGovernanceUnlocked } from '../../middleware/governanceMiddleware.js';
+import { requireFamilyRole } from '../../middleware/rbacMiddleware.js';
 import { upload } from '../../shared/controllers/mediaController.js';
 
 const router = express.Router();
@@ -62,8 +63,16 @@ router.post('/:familySpaceId/governance/transfer-ownership', requireGovernanceUn
 router.get('/:familySpaceId/claims', getFamilyAdminClaims);
 router.patch('/:familySpaceId/claims/:claimId', resolveFamilyAdminClaim);
 
-router.get('/:familySpaceId/branch-approvals', getFamilyAdminBranchApprovals);
-router.patch('/:familySpaceId/branch-approvals/:approvalId', resolveFamilyAdminBranchApproval);
+router.get(
+    '/:familySpaceId/branch-approvals',
+    requireFamilyRole('familySpaceId', ['owner', 'admin', 'family-admin', 'co-admin', 'branch-admin', 'editor']),
+    getFamilyAdminBranchApprovals
+);
+router.patch(
+    '/:familySpaceId/branch-approvals/:approvalId',
+    requireFamilyRole('familySpaceId', ['owner', 'admin', 'family-admin', 'co-admin', 'branch-admin', 'editor']),
+    resolveFamilyAdminBranchApproval
+);
 
 router.get('/:familySpaceId/moderation', getFamilyAdminModeration);
 router.patch('/:familySpaceId/moderation/:reportId', resolveFamilyAdminModeration);
