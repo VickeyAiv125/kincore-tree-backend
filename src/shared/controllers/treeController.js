@@ -1284,6 +1284,8 @@ export const getTreeData = async (req, res) => {
                     p.date_of_birth = dobStr.length >= 4
                         ? `${dobStr.substring(0, 4)}-01-01`
                         : dobStr;
+                    // This is a privacy-redacted year, not a real Jan 1 birthday.
+                    p.date_of_birth_precision = 'year';
                 }
                 if (p.latitude) p.latitude = null;
                 if (p.longitude) p.longitude = null;
