@@ -13,6 +13,45 @@ const COMPANY_LINK_FIELDS = [
     'other_link'
 ];
 
+const PROFILE_PRIVACY_FIELDS = [
+    'full_name', 'avatar_url', 'bio', 'date_of_birth', 'place_of_birth',
+    'occupation', 'company_name', 'website', 'linkedin', 'instagram', 'facebook', 'other_link'
+];
+const PROFILE_VISIBILITIES = ['public', 'family', 'close_relatives', 'lineage', 'admin', 'private'];
+const ADMIN_ROLES = ['owner', 'admin', 'family-admin', 'family admin', 'co-admin', 'co admin', 'branch-admin', 'branch admin'];
+
+const normalizeProfileVisibility = (fieldVisibility, fallback) => Object.fromEntries(
+    PROFILE_PRIVACY_FIELDS.map((field) => [
+        field,
+        PROFILE_VISIBILITIES.includes(fieldVisibility?.[field]) ? fieldVisibility[field] : fallback
+    ])
+);
+
+const isAdminRole = (role) => ADMIN_ROLES.includes(String(role || '').toLowerCase());
+
+const isDirectLineageRelation = (relation) => {
+    const normalized = String(relation || '').toLowerCase();
+    return ['father', 'mother', 'parent', 'son', 'daughter', 'child'].includes(normalized);
+};
+
+const canViewProfileField = (visibility, { isAdmin, isDirectRelative, isLineage }) => {
+    switch (visibility) {
+        case 'public':
+        case 'family':
+            // This endpoint already requires the viewer to belong to the family space.
+            return true;
+        case 'close_relatives':
+            return isDirectRelative;
+        case 'lineage':
+            return isLineage;
+        case 'admin':
+            return isAdmin;
+        case 'private':
+        default:
+            return false;
+    }
+};
+
 const pickCompanyLinks = (user = {}) => ({
     company_name: user.company_name ?? null,
     website: user.website ?? null,
@@ -225,13 +264,15 @@ export const getProfile = async (req, res) => {
         // Privacy for other profiles
         let isProfileLocked = false;
         let visibility = 'family';
+        let fieldVisibility = normalizeProfileVisibility(null, visibility);
         if (!isOwnProfile && targetUserId) {
             const { data: privacy } = await supabase
                 .from('user_privacy_settings')
-                .select('search_visibility, is_profile_locked')
+                .select('search_visibility, is_profile_locked, field_visibility')
                 .eq('user_id', targetUserId)
                 .maybeSingle();
             visibility = privacy?.search_visibility || 'family';
+            fieldVisibility = normalizeProfileVisibility(privacy?.field_visibility, visibility);
             // Locked only for explicit private / admin-only; family members can view within the space
             isProfileLocked = Boolean(
                 privacy?.is_profile_locked
@@ -261,6 +302,34 @@ export const getProfile = async (req, res) => {
         let relatives = [];
         if (targetPersonId && spaceId) {
             relatives = await getRelatives(targetPersonId, spaceId);
+        }
+
+        let viewerRole = null;
+        let isDirectRelative = false;
+        let isLineageRelative = false;
+        if (!isOwnProfile && targetUserId && spaceId) {
+            const [{ data: membership }, { data: viewerPerson }] = await Promise.all([
+                supabase
+                    .from('family_memberships')
+                    .select('role')
+                    .eq('user_id', viewerId)
+                    .eq('family_space_id', spaceId)
+                    .maybeSingle(),
+                supabase
+                    .from('persons')
+                    .select('id')
+                    .eq('claimed_by', viewerId)
+                    .eq('family_space_id', spaceId)
+                    .maybeSingle()
+            ]);
+            viewerRole = membership?.role || null;
+            const viewerPersonId = viewerPerson?.id;
+            const viewerRelative = relatives.find((relative) => relative.claimed_by === viewerId);
+            isDirectRelative = Boolean(viewerRelative);
+            isLineageRelative = Boolean(
+                viewerPersonId
+                && relatives.some((relative) => relative.id === viewerPersonId && isDirectLineageRelation(relative.relationToMe))
+            );
         }
 
         let events = [];
@@ -326,6 +395,31 @@ export const getProfile = async (req, res) => {
         const companyLinks = user ? pickCompanyLinks(user) : pickCompanyLinks({});
 
         const hidePrivate = !isOwnProfile && isProfileLocked;
+        const canViewField = (field) => isOwnProfile || (
+            (hidePrivate
+                ? ['full_name', 'avatar_url'].includes(field)
+                : canViewProfileField(fieldVisibility[field], {
+                isAdmin: isAdminRole(viewerRole),
+                isDirectRelative,
+                isLineage: isLineageRelative
+            }))
+        );
+        const visibleCompanyLinks = Object.fromEntries(
+            COMPANY_LINK_FIELDS.map((field) => [field, canViewField(field) ? companyLinks[field] : null])
+        );
+        const visibleDateOfBirth = canViewField('date_of_birth') ? dateOfBirth : null;
+        const visiblePlaceOfBirth = canViewField('place_of_birth') ? placeOfBirth : null;
+        const visibleEvents = events.filter((event) => {
+            if (event.id === `birth-${targetPersonId}`) {
+                return canViewField('date_of_birth');
+            }
+            return true;
+        }).map((event) => {
+            if (event.id === `birth-${targetPersonId}` && !canViewField('place_of_birth')) {
+                return { ...event, description: 'Birth event' };
+            }
+            return event;
+        });
 
         res.json({
             is_own_profile: isOwnProfile,
@@ -335,24 +429,24 @@ export const getProfile = async (req, res) => {
             person_id: targetPersonId,
             claimed: Boolean(targetUserId),
             profile: {
-                full_name: fullName,
-                avatar_url: avatarUrl,
-                bio: hidePrivate ? null : bio,
-                date_of_birth: hidePrivate ? null : dateOfBirth,
-                place_of_birth: hidePrivate ? null : placeOfBirth,
-                occupation: hidePrivate ? null : occupation,
+                full_name: canViewField('full_name') ? fullName : null,
+                avatar_url: canViewField('avatar_url') ? avatarUrl : null,
+                bio: canViewField('bio') ? bio : null,
+                date_of_birth: visibleDateOfBirth,
+                place_of_birth: visiblePlaceOfBirth,
+                occupation: canViewField('occupation') ? occupation : null,
                 spaces_count: spaceCount || 0,
-                ...(hidePrivate ? {} : companyLinks)
+                ...visibleCompanyLinks
             },
-            company_links: hidePrivate ? pickCompanyLinks({}) : companyLinks,
+            company_links: visibleCompanyLinks,
             vital_statistics: hidePrivate
                 ? null
                 : {
-                    full_name: fullName,
-                    born: dateOfBirth,
-                    location: placeOfBirth,
-                    occupation,
-                    ...companyLinks
+                    full_name: canViewField('full_name') ? fullName : null,
+                    born: visibleDateOfBirth,
+                    location: visiblePlaceOfBirth,
+                    occupation: canViewField('occupation') ? occupation : null,
+                    ...visibleCompanyLinks
                 },
             family_members: relatives.map(r => ({
                 id: r.id,
@@ -362,7 +456,7 @@ export const getProfile = async (req, res) => {
                 claimed_by: r.claimed_by || null,
                 user_id: r.claimed_by || null
             })),
-            key_life_events: hidePrivate ? [] : events
+            key_life_events: hidePrivate ? [] : visibleEvents
         });
     } catch (err) {
         console.error('[getProfile] Error:', err);
