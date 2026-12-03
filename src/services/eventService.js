@@ -123,6 +123,9 @@ const budgetAmount = (value) => {
 /** Fields the app sends that are not part of the original events row. */
 const eventExtras = (raw = {}) => {
     const extras = {};
+    if (raw.holiday_tag !== undefined) {
+        extras.holiday_tag = String(raw.holiday_tag || '').trim() || null;
+    }
     if (raw.timezone !== undefined) extras.timezone = raw.timezone || null;
     if (raw.currency !== undefined) extras.currency = raw.currency || null;
     if (raw.join_deadline !== undefined) extras.join_deadline = raw.join_deadline || null;
@@ -292,11 +295,13 @@ export const EventService = {
         }
 
         const d = new Date(event.start_date);
+        const inviteMethods = parseMaybeJson(event.invite_methods);
 
         return {
             ...event,
             ...ritualData,
             description,
+            holiday_tag: event.holiday_tag || inviteMethods?.holiday_tag || null,
             rsvps,
             date: d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }),
             time: event.event_time || d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
@@ -642,10 +647,19 @@ export const EventService = {
             updateData.rsvp_deadline = extras.join_deadline;
         }
         if (Object.keys(extras).length > 0) {
-            const currentMethods = updateData.invite_methods && typeof updateData.invite_methods === 'object'
-                ? updateData.invite_methods
-                : {};
-            updateData.invite_methods = { ...currentMethods, ...extras };
+            const { data: existingEvent, error: existingEventError } = await supabase
+                .from('events')
+                .select('invite_methods')
+                .eq('id', id)
+                .maybeSingle();
+            if (existingEventError) throw existingEventError;
+            const storedMethods = parseMaybeJson(existingEvent?.invite_methods);
+            const suppliedMethods = parseMaybeJson(updateData.invite_methods);
+            updateData.invite_methods = {
+                ...(storedMethods && typeof storedMethods === 'object' && !Array.isArray(storedMethods) ? storedMethods : {}),
+                ...(suppliedMethods && typeof suppliedMethods === 'object' && !Array.isArray(suppliedMethods) ? suppliedMethods : {}),
+                ...extras
+            };
         }
 
         const row = { ...pickEventRow(updateData) };
