@@ -275,13 +275,19 @@ CREATE TABLE IF NOT EXISTS public.migration_points (
     is_branch_migration BOOLEAN DEFAULT false,
     date_type VARCHAR(20),
     date_value DATE,
+    date_range_start DATE,
+    date_range_end DATE,
     approximate_period VARCHAR(100),
     description TEXT,
     visibility VARCHAR(50) DEFAULT 'family',
     tags JSONB DEFAULT '[]'::jsonb,
     persons JSONB DEFAULT '[]'::jsonb,
     branches JSONB DEFAULT '[]'::jsonb,
-    created_at TIMESTAMPTZ DEFAULT TIMEZONE('utc', NOW())
+    media JSONB DEFAULT '[]'::jsonb,
+    history_chapters JSONB DEFAULT '[]'::jsonb,
+    sources TEXT,
+    created_at TIMESTAMPTZ DEFAULT TIMEZONE('utc', NOW()),
+    updated_at TIMESTAMPTZ
 );
 
 CREATE TABLE IF NOT EXISTS public.family_history (

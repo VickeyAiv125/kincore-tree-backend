@@ -648,6 +648,10 @@ export const getFamilyAdminMigrationMap = async (req, res) => {
         const context = await requireFamilyAdmin(req, res);
         if (!context) return;
 
+        if (req.query.capability === 'manage') {
+            return res.json({ can_manage: true, family_space_id: context.familySpaceId });
+        }
+
         // Fetch custom migration points from migration_points table
         const { data: migrationPoints, error: mError } = await supabase
             .from('migration_points')
