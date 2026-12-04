@@ -57,6 +57,7 @@ const PORT = process.env.PORT || 5000;
 // Cloud deployments retain Express/Node's existing all-interface default.
 const HOST = process.env.HOST || '0.0.0.0';
 const runBackgroundJobs = process.env.RUN_BACKGROUND_JOBS !== 'false';
+let giftDrawCronRunning = false;
 
 // Required behind nginx so express-rate-limit can read X-Forwarded-For safely.
 app.set('trust proxy', 1);
@@ -199,9 +200,12 @@ app.listen(PORT, HOST, async () => {
     startTelemetryCron(); // Start tracking telemetry in the background
     await initWorkerHeartbeat(); // Start background worker heartbeat
 
-    // Gift exchange: auto-run draws when draw_date has passed (hourly)
-    const HOUR_MS = 60 * 60 * 1000;
+    // Gift exchange: check due draws once a minute so configured draw times
+    // are honored closely without needing an external scheduler.
+    const GIFT_DRAW_CHECK_INTERVAL_MS = 60 * 1000;
     const runGiftDrawCron = async () => {
+        if (giftDrawCronRunning) return;
+        giftDrawCronRunning = true;
         try {
             const { GiftExchangeService } = await import('./src/services/giftExchangeService.js');
             const result = await GiftExchangeService.runDueDraws();
@@ -210,10 +214,12 @@ app.listen(PORT, HOST, async () => {
             }
         } catch (err) {
             console.warn('[GiftExchange] Cron error:', err.message);
+        } finally {
+            giftDrawCronRunning = false;
         }
     };
     setTimeout(runGiftDrawCron, 15_000);
-    setInterval(runGiftDrawCron, HOUR_MS);
+    setInterval(runGiftDrawCron, GIFT_DRAW_CHECK_INTERVAL_MS);
 });
 
 export default app;

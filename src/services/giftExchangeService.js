@@ -36,6 +36,27 @@ const isPairingDrawCompleted = async (event) => {
     return (await completedLegacyDrawIds([event])).has(event.id);
 };
 
+const getGiftSignupCutoff = (event) => {
+    const timestamp = (value) => {
+        const parsed = value ? new Date(value).getTime() : Number.NaN;
+        return Number.isFinite(parsed) ? parsed : null;
+    };
+    const configuredCutoffs = [
+        timestamp(event.join_deadline),
+        timestamp(event.rsvp_deadline),
+        timestamp(event.draw_date)
+    ].filter((value) => value != null);
+    const eventStart = timestamp(event.start_date);
+    const eventEnd = timestamp(event.end_date) ?? eventStart;
+
+    // Explicit signup/draw deadlines take precedence, but the event end is
+    // always a hard upper bound. If none were configured, close at event start.
+    const cutoffs = configuredCutoffs.length
+        ? [...configuredCutoffs, ...(eventEnd == null ? [] : [eventEnd])]
+        : [eventStart ?? eventEnd].filter((value) => value != null);
+    return cutoffs.length ? Math.min(...cutoffs) : null;
+};
+
 const fisherYates = (arr) => {
     const a = [...arr];
     for (let i = a.length - 1; i > 0; i -= 1) {
@@ -247,6 +268,13 @@ export const GiftExchangeService = {
         const event = await this.getEventOrThrow(eventId);
         await this.assertGiftExchangeEnabled(event);
 
+        const signupCutoff = getGiftSignupCutoff(event);
+        if (signupCutoff != null && Date.now() >= signupCutoff) {
+            const err = new Error('Sign-up for this gift exchange has closed');
+            err.status = 409;
+            throw err;
+        }
+
         if (await isPairingDrawCompleted(event)) {
             const err = new Error('Gift draw already completed. Joining is closed.');
             err.status = 400;
@@ -403,13 +431,56 @@ export const GiftExchangeService = {
             .eq('user_id', row.recipient.id)
             .maybeSingle();
 
+        const eventEndValue = event.end_date || event.start_date;
+        const eventEndTime = eventEndValue
+            ? new Date(eventEndValue).getTime()
+            : Number.NaN;
+        const eventEnded = Number.isFinite(eventEndTime) && eventEndTime <= Date.now();
+        const inviteMethods = getInviteMethods(event);
+        const keepGiversSecretValue = event.keep_givers_secret
+            ?? inviteMethods.keep_givers_secret
+            ?? inviteMethods.anonymous_mode;
+        // The PRD defaults to anonymous until the event ends. A family may
+        // explicitly disable anonymity and reveal the giver after the draw.
+        const keepGiversSecret = keepGiversSecretValue == null
+            ? true
+            : toBool(keepGiversSecretValue);
+        let giftGiver = null;
+
+        if (!keepGiversSecret || eventEnded) {
+            const { data: giverAssignment, error: giverAssignmentError } = await supabase
+                .from('gift_exchange_participants')
+                .select('user_id')
+                .eq('event_id', eventId)
+                .eq('recipient_id', userId)
+                .neq('user_id', userId)
+                .limit(1)
+                .maybeSingle();
+
+            if (giverAssignmentError) throw giverAssignmentError;
+            if (giverAssignment?.user_id) {
+                const { data: giver, error: giverError } = await supabase
+                    .from('users')
+                    .select('id, first_name, last_name, avatar_url')
+                    .eq('id', giverAssignment.user_id)
+                    .maybeSingle();
+
+                if (giverError) throw giverError;
+                if (giver) giftGiver = giver;
+            }
+        }
+
         const r = row.recipient;
         return {
             recipient_id: r.id,
             recipient_name: `${r.first_name || ''} ${r.last_name || ''}`.trim() || 'Member',
             recipient_avatar: r.avatar_url || null,
             preferences: recipientPrefs?.preferences || null,
-            gift_status: row.gift_status || 'Not Started'
+            gift_status: row.gift_status || 'Not Started',
+            gift_giver_name: giftGiver
+                ? `${giftGiver.first_name || ''} ${giftGiver.last_name || ''}`.trim() || 'Family member'
+                : null,
+            gift_giver_avatar: giftGiver?.avatar_url || null
         };
     },
 
@@ -734,7 +805,7 @@ export const GiftExchangeService = {
             .from('events')
             .select('id, title')
             .eq('include_gift_exchange', true)
-            .eq('gift_draw_completed', false)
+            .or('gift_draw_completed.is.null,gift_draw_completed.eq.false')
             .not('draw_date', 'is', null)
             .lte('draw_date', now);
 
