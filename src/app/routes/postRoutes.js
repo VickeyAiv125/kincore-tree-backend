@@ -2,6 +2,7 @@ import express from 'express';
 import {
     createPost,
     getPosts,
+    getAudienceOptions,
     deletePost,
     addReaction,
     addComment,
@@ -23,6 +24,7 @@ const router = express.Router();
 // GET  /api/posts?family_space_id=UUID&page=1&limit=20
 router.get('/', authMiddleware, getPosts);
 router.get('/reels', authMiddleware, getReels);
+router.get('/audience-options', authMiddleware, getAudienceOptions);
 
 // ── Create Post (multipart: content, family_space_id, visibility, comment_permission, tagged_users, up to 5 media files) ──
 // POST /api/posts

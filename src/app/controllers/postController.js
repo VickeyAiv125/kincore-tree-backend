@@ -1,15 +1,29 @@
 import { supabase } from '../../config/supabaseClient.js';
 import { logActivity } from '../../utils/logger.js';
-import { uploadFile, BUCKETS } from '../../config/storageClient.js';
+import { randomUUID } from 'node:crypto';
 import { createNotification } from '../../shared/controllers/notificationController.js';
 import {
     parsePostSettingsBody,
     settingsFromPost,
     canUserSeePost,
     canUserCommentOnPost,
-    normalizeVisibility
+    normalizeVisibility,
+    isPostUuid
 } from '../../utils/postSettings.js';
 import multer from 'multer';
+import { checkPostAccess, postAudienceOptions, postAudienceContext, resolvePostAudience,
+    uploadPostMedia, postsWithMedia, visiblePostPage } from '../../services/postAudienceService.js';
+
+const postSettingsFields = 'id,user_id,family_space_id,visibility,audience_branch_id,audience_family_ids,comment_permission,visibility_except_ids,visibility_allowed_ids,comment_allowed_ids';
+const pageNumber = (value, defaultValue, max) => Math.max(1, Math.min(max, parseInt(value, 10) || defaultValue));
+
+export const getAudienceOptions = async (req, res) => {
+    try {
+        res.json(await postAudienceOptions(req.user.id, req.query.family_space_id));
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
+    }
+};
 import { recordRewardSubmission } from '../../services/rewardSubmissionService.js';
 
 // Multer setup for post media uploads (images/videos)
@@ -27,51 +41,32 @@ export const upload = multer({
 /**
  * GET Feed — family posts + stories bar
  * PRD Section 13: chronological, no algorithmic ranking
- * Visibility: public | friends | friends_except | specific_friends | family | branch
+ * Visibility follows the post audience, membership and active family connections.
  */
 export const getPosts = async (req, res) => {
     try {
-        const { family_space_id, visibility, page = 1, limit = 20 } = req.query;
-        const { user } = req;
-        const offset = (page - 1) * limit;
+        const { family_space_id, visibility } = req.query;
+        if (!isPostUuid(family_space_id)) return res.status(400).json({ error: 'A valid family space is required.' });
+        const familyId = family_space_id.toLowerCase();
+        const page = pageNumber(req.query.page, 1, 10000);
+        const limit = pageNumber(req.query.limit, 20, 1000);
+        const filter = normalizeVisibility(visibility, null);
+        if (visibility && !filter) return res.status(400).json({ error: 'Invalid visibility option.' });
 
-        let dbQuery = supabase
-            .from('posts')
-            .select(`
-                *,
-                users (id, first_name, last_name, avatar_url),
+        const query = () => {
+            let builder = supabase.from('posts').select(`
+                *, users (id, first_name, last_name, avatar_url),
                 comments (id, content, created_at, users(first_name, last_name, avatar_url)),
                 reactions (id, type, user_id)
-            `)
-            .eq('family_space_id', family_space_id)
-            .is('deleted_at', null);
-
-        if (visibility) {
-            dbQuery = dbQuery.eq('visibility', visibility);
-        } else {
-            dbQuery = dbQuery.in('visibility', [
-                'family',
-                'public',
-                'friends',
-                'friends_except',
-                'specific_friends',
-                'branch'
-            ]);
-        }
-
-        // Over-fetch slightly so friends_except / specific_friends filtering still fills a page
-        const fetchLimit = parseInt(limit) * 3;
-        const { data, error } = await dbQuery
-            .order('created_at', { ascending: false })
-            .range(offset, offset + fetchLimit - 1);
-
-        if (error) throw error;
-
-        const visible = (data || []).filter((post) => canUserSeePost(post, user.id));
-        const posts = visible.slice(0, parseInt(limit));
-        res.json({ posts, page: parseInt(page), limit: parseInt(limit) });
+            `).or(`family_space_id.eq.${familyId},and(visibility.eq.connected_families,audience_family_ids.cs.{${familyId}})`)
+                .is('deleted_at', null).order('created_at', { ascending: false }).order('id', { ascending: false });
+            if (filter) builder = builder.eq('visibility', filter);
+            return builder;
+        };
+        const posts = await visiblePostPage(query, req.user.id, page, limit);
+        res.json({ posts: await postsWithMedia(posts), page, limit });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };
 
@@ -80,43 +75,35 @@ export const getPosts = async (req, res) => {
  */
 export const getReels = async (req, res) => {
     try {
-        const { family_space_id, page = 1, limit = 10 } = req.query;
-        const query = String(req.query.query || '').trim().slice(0, 100);
-        if (family_space_id) {
-            const { data: membership, error: membershipError } = await supabase
-                .from('family_memberships')
-                .select('user_id')
-                .eq('family_space_id', family_space_id)
-                .eq('user_id', req.user.id)
-                .maybeSingle();
-            if (membershipError) throw membershipError;
-            if (!membership) return res.status(403).json({ error: 'Access denied to this family space' });
+        const { family_space_id } = req.query;
+        const page = pageNumber(req.query.page, 1, 10000);
+        const limit = pageNumber(req.query.limit, 10, 50);
+        const search = String(req.query.query || '').trim().slice(0, 100).replace(/[%_,]/g, '');
+        if (family_space_id && !isPostUuid(family_space_id)) {
+            return res.status(400).json({ error: 'A valid family space is required.' });
         }
-        const offset = (page - 1) * limit;
-
-        let reelsQuery = supabase
-            .from('posts')
-            .select(`
-                *,
-                users (id, first_name, last_name, avatar_url),
-                comments (id, content, created_at, users(first_name, last_name, avatar_url)),
-                reactions (id, type, user_id)
-            `)
-            .eq('post_type', 'reel')
-            .is('deleted_at', null)
-            .order('created_at', { ascending: false });
-        if (query) reelsQuery = reelsQuery.ilike('content', `%${query.replace(/[%_,]/g, '')}%`);
-        if (family_space_id) reelsQuery = reelsQuery.eq('family_space_id', family_space_id);
-        const { data, error } = await reelsQuery.range(offset, offset + Math.min(parseInt(limit, 10) || 10, 50) - 1);
-
-        if (error) throw error;
+        const query = () => {
+            let builder = supabase.from('posts').select(`
+                *, users (id, first_name, last_name, avatar_url),
+                comments (id), reactions (id, type, user_id)
+            `).eq('post_type', 'reel').is('deleted_at', null)
+                .order('created_at', { ascending: false }).order('id', { ascending: false });
+            if (search) builder = builder.ilike('content', `%${search}%`);
+            if (family_space_id) {
+                const familyId = family_space_id.toLowerCase();
+                builder = builder.or(`family_space_id.eq.${familyId},and(visibility.eq.connected_families,audience_family_ids.cs.{${familyId}})`);
+            }
+            return builder;
+        };
+        const visible = await visiblePostPage(query, req.user.id, page, limit);
+        const data = await postsWithMedia(visible);
 
         // Map data to match Flutter app expectations (ReelsController)
         const formatted = data.map(post => ({
             id: post.id,
             videoUrl: post.media_urls?.[0] || '',
-            user: `${post.users.first_name || ''} ${post.users.last_name || ''}`.trim(),
-            userPic: post.users.avatar_url || '',
+            user: `${post.users?.first_name || ''} ${post.users?.last_name || ''}`.trim(),
+            userPic: post.users?.avatar_url || '',
             likes: post.reactions?.length || 0,
             isLiked: (post.reactions || []).some(r => r.user_id === req.user.id),
             comments: (post.comments?.length || 0).toString(),
@@ -127,7 +114,7 @@ export const getReels = async (req, res) => {
 
         res.json(formatted);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };
 
@@ -140,9 +127,9 @@ export const getReels = async (req, res) => {
  *   file[]         — optional, up to 5 images/videos (field name: 'media')
  *   content        — text body ("What's on your mind?")
  *   family_space_id
- *   visibility     — public | friends | friends_except | specific_friends | family | branch
- *   comment_permission — followers | friends | chosen_friends (default: friends)
- *   visibility_except_ids / visibility_allowed_ids / comment_allowed_ids — JSON user ID arrays
+ *   visibility     — family | branch | connected_families | public (default: family)
+ *   audience_family_ids — selected connected family IDs (JSON array)
+ *   comment_permission — audience | family | author_only (default: audience)
  *   post_type      — text | media | event | milestone | product (default: text)
  *   tagged_users   — JSON array of user IDs e.g. ["uuid1","uuid2"]
  */
@@ -166,16 +153,16 @@ export const createPost = async (req, res) => {
         const visibility = settings.visibility
             || normalizeVisibility(req.body.visibility, 'family')
             || 'family';
-        const comment_permission = settings.comment_permission || 'friends';
+        const comment_permission = settings.comment_permission || 'audience';
+        const audience = await resolvePostAudience(user.id, family_space_id, visibility, settings.audience_family_ids);
 
         // Upload media files to Supabase storage
-        let media_urls = [];
+        const privateMedia = [];
         if (req.files && req.files.length > 0) {
             for (const file of req.files) {
                 const ext = file.originalname.split('.').pop().toLowerCase();
-                const path = `posts/${family_space_id}/${user.id}-${Date.now()}-${Math.random().toString(36).substring(7)}.${ext}`;
-                const url = await uploadFile(BUCKETS.MEDIA, path, file.buffer, file.mimetype);
-                media_urls.push(url);
+                const path = `${family_space_id}/${user.id}/${randomUUID()}.${ext}`;
+                privateMedia.push(await uploadPostMedia(path, file.buffer, file.mimetype));
             }
         }
 
@@ -207,9 +194,10 @@ export const createPost = async (req, res) => {
                 family_space_id,
                 content: content || '',
                 post_type: final_post_type,
-                media_urls: media_urls.length > 0 ? media_urls : null,
+                private_media_paths: privateMedia,
                 tagged_users: tags.length > 0 ? tags : null,
                 visibility,
+                ...audience,
                 comment_permission,
                 visibility_except_ids: settings.visibility_except_ids,
                 visibility_allowed_ids: settings.visibility_allowed_ids,
@@ -223,17 +211,20 @@ export const createPost = async (req, res) => {
         await recordRewardSubmission({ userId: user.id, familySpaceId: family_space_id,
             actionType: 'family_post', sourceType: 'posts', sourceId: data.id });
 
-        const { dispatchNotification } = await import('../../services/notificationService.js');
-        dispatchNotification(
-            family_space_id,
-            'New content posted',
-            'New family content',
-            content ? String(content).slice(0, 140) : 'A new post was published in your family space.'
-        ).catch(() => {});
+        if (visibility === 'family' || visibility === 'public') {
+            const { dispatchNotification } = await import('../../services/notificationService.js');
+            dispatchNotification(
+                family_space_id,
+                'New content posted',
+                'New family content',
+                'A new post was published in your family space.'
+            ).catch(() => {});
+        }
 
-        res.status(201).json(data);
+        const [created] = await postsWithMedia([data]);
+        res.status(201).json(created);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };
 
@@ -247,7 +238,7 @@ export const getPostSettings = async (req, res) => {
 
         const { data: post, error } = await supabase
             .from('posts')
-            .select('id, user_id, visibility, comment_permission, visibility_except_ids, visibility_allowed_ids, comment_allowed_ids')
+            .select(postSettingsFields)
             .eq('id', id)
             .is('deleted_at', null)
             .maybeSingle();
@@ -258,7 +249,7 @@ export const getPostSettings = async (req, res) => {
 
         res.json(settingsFromPost(post));
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };
 
@@ -272,7 +263,7 @@ export const updatePostSettings = async (req, res) => {
 
         const { data: post, error: findErr } = await supabase
             .from('posts')
-            .select('id, user_id, visibility, comment_permission, visibility_except_ids, visibility_allowed_ids, comment_allowed_ids')
+            .select(postSettingsFields)
             .eq('id', id)
             .is('deleted_at', null)
             .maybeSingle();
@@ -287,7 +278,15 @@ export const updatePostSettings = async (req, res) => {
         }
 
         const patch = {};
-        if (settings.visibility) patch.visibility = settings.visibility;
+        if (settings.visibility || req.body.audience_family_ids != null) {
+            patch.visibility = settings.visibility || post.visibility;
+            const selected = req.body.audience_family_ids != null ? settings.audience_family_ids : post.audience_family_ids || [];
+            const audience = await resolvePostAudience(user.id, post.family_space_id, patch.visibility, selected);
+            if (patch.visibility === 'branch' && post.visibility === 'branch' && post.audience_branch_id) {
+                audience.audience_branch_id = post.audience_branch_id;
+            }
+            Object.assign(patch, audience);
+        }
         if (settings.comment_permission) patch.comment_permission = settings.comment_permission;
         if (
             req.body.visibility_except_ids != null
@@ -318,14 +317,14 @@ export const updatePostSettings = async (req, res) => {
             .from('posts')
             .update(patch)
             .eq('id', id)
-            .select('id, user_id, visibility, comment_permission, visibility_except_ids, visibility_allowed_ids, comment_allowed_ids')
+            .select(postSettingsFields)
             .single();
 
         if (error) throw error;
         await logActivity(user.id, 'UPDATE_POST_SETTINGS', 'posts', id, post, data);
         res.json(settingsFromPost(data));
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };
 
@@ -342,7 +341,7 @@ export const deletePost = async (req, res) => {
         await supabase.from('posts').update({ deleted_at: new Date().toISOString() }).eq('id', id);
         res.json({ message: 'Post deleted' });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };
 
@@ -354,6 +353,7 @@ export const addReaction = async (req, res) => {
     try {
         const { post_id, type } = req.body;
         const { user } = req;
+        const { post } = await checkPostAccess(user.id, post_id);
 
         const { data: existing } = await supabase
             .from('reactions')
@@ -376,8 +376,7 @@ export const addReaction = async (req, res) => {
         if (error) throw error;
 
         // ── TRIGGER NOTIFICATION (Except if reacting to own post) ──
-        const { data: post } = await supabase.from('posts').select('user_id').eq('id', post_id).single();
-        if (post && post.user_id !== user.id) {
+        if (post.user_id !== user.id) {
             const { data: sender } = await supabase.from('users').select('first_name').eq('id', user.id).single();
             await createNotification({
                 user_id: post.user_id,
@@ -390,7 +389,7 @@ export const addReaction = async (req, res) => {
 
         res.json({ ...data, action: 'added' });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };
 
@@ -408,18 +407,8 @@ export const addComment = async (req, res) => {
             return res.status(400).json({ error: 'content is required' });
         }
 
-        const { data: post, error: postErr } = await supabase
-            .from('posts')
-            .select('id, user_id, visibility, comment_permission, visibility_except_ids, visibility_allowed_ids, comment_allowed_ids, deleted_at')
-            .eq('id', post_id)
-            .maybeSingle();
-
-        if (postErr) throw postErr;
-        if (!post || post.deleted_at) return res.status(404).json({ error: 'Post not found' });
-        if (!canUserSeePost(post, user.id)) {
-            return res.status(403).json({ error: 'You cannot view this post' });
-        }
-        if (!canUserCommentOnPost(post, user.id)) {
+        const { post, context } = await checkPostAccess(user.id, post_id);
+        if (!canUserCommentOnPost(post, context)) {
             return res.status(403).json({ error: 'You cannot comment on this post' });
         }
 
@@ -444,7 +433,7 @@ export const addComment = async (req, res) => {
 
         res.status(201).json(data);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };
 
@@ -454,6 +443,7 @@ export const addComment = async (req, res) => {
 export const getComments = async (req, res) => {
     try {
         const { id } = req.params;
+        await checkPostAccess(req.user.id, id);
         const { data, error } = await supabase
             .from('comments')
             .select('*, users(first_name, last_name, avatar_url)')
@@ -462,7 +452,7 @@ export const getComments = async (req, res) => {
         if (error) throw error;
         res.json(data);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };
 
@@ -479,7 +469,7 @@ export const deleteComment = async (req, res) => {
         await supabase.from('comments').delete().eq('id', id);
         res.json({ message: 'Comment deleted' });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };
 
@@ -491,6 +481,7 @@ export const toggleBookmark = async (req, res) => {
     try {
         const { post_id } = req.body;
         const { user } = req;
+        await checkPostAccess(user.id, post_id);
 
         const { data: existing } = await supabase
             .from('bookmarks')
@@ -507,7 +498,7 @@ export const toggleBookmark = async (req, res) => {
         await supabase.from('bookmarks').insert({ post_id, user_id: user.id });
         res.json({ message: 'Post bookmarked', bookmarked: true });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };
 
@@ -523,9 +514,13 @@ export const getBookmarks = async (req, res) => {
             .eq('user_id', user.id)
             .order('created_at', { ascending: false });
         if (error) throw error;
-        res.json(data);
+        const rows = data || [];
+        const context = await postAudienceContext(user.id, rows.map(row => row.posts).filter(Boolean));
+        const visible = rows.filter(row => canUserSeePost(row.posts, context));
+        const posts = await postsWithMedia(visible.map(row => row.posts));
+        res.json(visible.map((row, index) => ({ ...row, posts: posts[index] })));
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };
 
@@ -537,6 +532,7 @@ export const reportPost = async (req, res) => {
     try {
         const { post_id, reason } = req.body;
         const { user } = req;
+        const { post } = await checkPostAccess(user.id, post_id);
         const { data, error } = await supabase
             .from('abuse_reports')
             .insert({ 
@@ -557,7 +553,6 @@ export const reportPost = async (req, res) => {
         });
 
         try {
-            const { data: post } = await supabase.from('posts').select('family_space_id').eq('id', post_id).maybeSingle();
             if (post?.family_space_id) {
                 const { dispatchNotification } = await import('../../services/notificationService.js');
                 dispatchNotification(
@@ -573,6 +568,6 @@ export const reportPost = async (req, res) => {
 
         res.status(201).json({ message: 'Post reported', report: data });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };

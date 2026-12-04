@@ -1,19 +1,21 @@
 /**
  * Post Settings helpers — visibility + who can comment.
- * Aligns with Flutter Post Settings UI (public / friends / friends_except / specific_friends
- * and followers / friends / chosen_friends).
+ * New posts use family audiences. Existing saved audience values remain readable.
  */
 
+export const FAMILY_POST_AUDIENCES = ['family', 'branch', 'connected_families', 'public'];
 export const POST_VISIBILITY = [
     'public',
     'friends',
     'friends_except',
     'specific_friends',
     'family',
-    'branch'
+    'branch',
+    'connected_families'
 ];
 
-export const COMMENT_PERMISSIONS = ['followers', 'friends', 'chosen_friends'];
+export const FAMILY_COMMENT_PERMISSIONS = ['audience', 'family', 'author_only'];
+export const COMMENT_PERMISSIONS = [...FAMILY_COMMENT_PERMISSIONS, 'followers', 'friends', 'chosen_friends'];
 
 const VISIBILITY_ALIASES = {
     Public: 'public',
@@ -73,14 +75,18 @@ export const normalizeCommentPermission = (value, fallback = 'friends') => {
 export const parsePostSettingsBody = (body = {}) => {
     const visibility = normalizeVisibility(
         body.visibility ?? body.who_can_see,
-        undefined
+        null
     );
     const comment_permission = normalizeCommentPermission(
         body.comment_permission ?? body.who_can_comment ?? body.commentPrivacy,
-        undefined
+        null
     );
 
     const errors = [];
+    const audience_family_ids = asIdArray(body.audience_family_ids).map(id => id.toLowerCase());
+    if (audience_family_ids.length > 50 || audience_family_ids.some(id => !isPostUuid(id))) {
+        errors.push('Invalid connected family selection.');
+    }
     if (body.visibility != null || body.who_can_see != null) {
         if (!visibility) errors.push('Invalid visibility option');
     }
@@ -96,6 +102,7 @@ export const parsePostSettingsBody = (body = {}) => {
         errors,
         visibility,
         comment_permission,
+        audience_family_ids: [...new Set(audience_family_ids)],
         visibility_except_ids: asIdArray(
             body.visibility_except_ids ?? body.friends_except_ids ?? body.except_user_ids
         ),
@@ -115,40 +122,59 @@ export const settingsFromPost = (post) => ({
     visibility_except_ids: post.visibility_except_ids || [],
     visibility_allowed_ids: post.visibility_allowed_ids || [],
     comment_allowed_ids: post.comment_allowed_ids || [],
-    options: {
-        visibility: ['public', 'friends', 'friends_except', 'specific_friends'],
-        comment_permission: COMMENT_PERMISSIONS
-    }
+    audience_family_ids: post.audience_family_ids || [],
+    options: { visibility: FAMILY_POST_AUDIENCES, comment_permission: FAMILY_COMMENT_PERMISSIONS }
 });
 
-export const canUserSeePost = (post, userId) => {
-    const visibility = post.visibility || 'family';
-    const uid = String(userId);
-    if (String(post.user_id) === uid) return true;
+export const isPostUuid = value => typeof value === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 
-    if (visibility === 'public' || visibility === 'family' || visibility === 'friends' || visibility === 'branch') {
-        return true;
+export const publicPostAllowed = space =>
+    Boolean(space && space.status !== 'suspended' &&
+        (space.settings?.allow_public_posts ?? ['public', 'listed on marketplace'].includes(String(space.visibility).toLowerCase())) === true);
+
+export const canUserSeePost = (post, context) => {
+    if (!post || post.deleted_at) return false;
+    const { userId, memberships, spaces, connections } = context;
+    const space = spaces.get(post.family_space_id);
+    if (!space || space.status === 'suspended') return false;
+    if (post.user_id === userId) return true;
+    const membership = memberships.get(post.family_space_id);
+    switch (String(post.visibility || 'family').toLowerCase()) {
+    case 'public':
+        return Boolean(membership) || publicPostAllowed(space);
+    case 'family':
+    case 'friends':
+        return Boolean(membership);
+    case 'branch':
+        return Boolean(post.audience_branch_id && membership?.branch_id === post.audience_branch_id);
+    case 'connected_families': {
+        const peers = connections.get(post.family_space_id);
+        return (post.audience_family_ids || []).some(id =>
+            memberships.has(id) && peers?.has(id) && spaces.has(id) && spaces.get(id).status !== 'suspended');
     }
-    if (visibility === 'friends_except') {
-        const except = (post.visibility_except_ids || []).map(String);
-        return !except.includes(uid);
+    case 'friends_except':
+        return Boolean(membership) && !(post.visibility_except_ids || []).includes(userId);
+    case 'specific_friends':
+        return (post.visibility_allowed_ids || []).includes(userId);
+    default:
+        return false;
     }
-    if (visibility === 'specific_friends') {
-        const allowed = (post.visibility_allowed_ids || []).map(String);
-        return allowed.includes(uid);
-    }
-    return true;
 };
 
-export const canUserCommentOnPost = (post, userId) => {
-    const uid = String(userId);
-    if (String(post.user_id) === uid) return true;
-
-    const permission = post.comment_permission || 'friends';
-    if (permission === 'followers' || permission === 'friends') return true;
-    if (permission === 'chosen_friends') {
-        const allowed = (post.comment_allowed_ids || []).map(String);
-        return allowed.includes(uid);
+export const canUserCommentOnPost = (post, context) => {
+    if (!canUserSeePost(post, context)) return false;
+    if (post.user_id === context.userId) return true;
+    switch (String(post.comment_permission || 'audience').toLowerCase()) {
+    case 'audience':
+    case 'followers':
+    case 'friends':
+        return true;
+    case 'family':
+        return context.memberships.has(post.family_space_id);
+    case 'chosen_friends':
+        return (post.comment_allowed_ids || []).includes(context.userId);
+    default:
+        return false;
     }
-    return false;
 };
