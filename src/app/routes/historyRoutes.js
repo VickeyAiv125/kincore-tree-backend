@@ -3,7 +3,19 @@ import { getHistory, createHistoryChapter, getMigrationHistory, getMigrationRout
 import { authMiddleware } from '../../middleware/authMiddleware.js';
 import { requireFamilyRole } from '../../middleware/rbacMiddleware.js';
 
+import {
+    listChapters, createChapter, readChapter, suggestChapterEdit, applyChapterChange, readChapterRevision
+} from '../controllers/familyHistoryController.js';
+
 const router = express.Router();
+
+const chapters = '/families/:familyId/chapters';
+router.get(chapters, authMiddleware, listChapters);
+router.post(chapters, authMiddleware, createChapter);
+router.get(chapters + '/:chapterId', authMiddleware, readChapter);
+router.post(chapters + '/:chapterId/suggestions', authMiddleware, suggestChapterEdit);
+router.post(chapters + '/:chapterId/actions', authMiddleware, applyChapterChange);
+router.get(chapters + '/:chapterId/revisions/:version', authMiddleware, readChapterRevision);
 
 const anyRole = ['owner', 'admin', 'branch admin', 'member', 'guest'];
 
