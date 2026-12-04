@@ -1,5 +1,5 @@
 import express from 'express';
-import { createBio, getBios, getBioDetails, bioUpload } from '../controllers/bioController.js';
+import { createBio, getBios, getBioDetails, applyBioAction, bioUpload } from '../controllers/bioController.js';
 import { authMiddleware } from '../../middleware/authMiddleware.js';
 
 const router = express.Router();
@@ -15,5 +15,6 @@ router.get('/:family_space_id/bios', authMiddleware, getBios);
 
 // GET single bio details (generic route for bio ID)
 router.get('/bios/:id', authMiddleware, getBioDetails);
+router.post('/bios/:id/actions', authMiddleware, bioUpload, applyBioAction);
 
 export default router;

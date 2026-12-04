@@ -29,8 +29,7 @@ function version(value) {
     return value;
 }
 
-async function access(req) {
-    const { familyId } = req.params;
+export async function accessFamilyHistory(req, familyId = req.params.familyId) {
     const userId = req.user.id;
     if (!isUuid(familyId)) fail(400, 'A valid family space is required.');
 
@@ -58,7 +57,7 @@ async function access(req) {
 
 const endpoint = handler => async (req, res) => {
     try {
-        const scope = await access(req);
+        const scope = await accessFamilyHistory(req);
         await handler(req, res, scope);
     } catch (error) {
         const rpcStatus = { PT400: 400, PT404: 404, PT409: 409 }[error.code];
