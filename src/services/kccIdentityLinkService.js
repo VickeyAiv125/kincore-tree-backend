@@ -59,15 +59,32 @@ export const validateKccSession = (token, profile, expectedAudience) => {
     const issuer = String(process.env.KCC_ID_ISSUER || process.env.KCC_ID_BASE_URL || '').replace(/\/$/, '');
     const audience = String(expectedAudience || process.env.KCC_WALLET_AUDIENCE || 'bigk_wallet');
     const audiences = Array.isArray(claims?.aud) ? claims.aud : [claims?.aud];
-    if (!issuer || claims?.iss !== issuer || !audiences.includes(audience) ||
-        !Number.isFinite(Number(claims?.exp)) || Number(claims.exp) <= Math.floor(Date.now() / 1000) ||
-        !isUuid(String(claims?.sub || '')) || claims.sub !== kccIdFromProfile(profile)) {
+    const failures = [];
+    if (!issuer || claims?.iss !== issuer) failures.push('issuer');
+    if (!audiences.includes(audience)) failures.push('audience');
+    if (!Number.isFinite(Number(claims?.exp)) || Number(claims.exp) <= Math.floor(Date.now() / 1000)) {
+        failures.push('expiry');
+    }
+    if (!isUuid(String(claims?.sub || '')) || claims.sub !== kccIdFromProfile(profile)) {
+        failures.push('subject');
+    }
+    if (failures.length > 0) {
         const error = new Error('KCC wallet session has an invalid issuer, audience, subject or expiry.');
         error.status = 401;
+        // Record only failed claim categories. Never log or return token claims.
+        error.validationFailures = failures;
         throw error;
     }
     return claims;
 };
 
-export const validateKccWalletSession = (token, profile) =>
-    validateKccSession(token, profile, process.env.KCC_WALLET_AUDIENCE || 'bigk_wallet');
+export const validateKccWalletSession = (token, profile) => {
+    try {
+        return validateKccSession(token, profile, process.env.KCC_WALLET_AUDIENCE || 'bigk_wallet');
+    } catch (error) {
+        // A rejected KCC wallet token must not be confused with an expired
+        // Kincore session by clients that clear their main session on HTTP 401.
+        if (error.status === 401) error.status = 403;
+        throw error;
+    }
+};

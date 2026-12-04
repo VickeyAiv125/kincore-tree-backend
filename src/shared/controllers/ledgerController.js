@@ -58,7 +58,7 @@ const requireMatchingKccSession = async (req) => {
     const token = String(req.headers['x-kcc-wallet-token'] || '').trim();
     if (!token) {
         const error = new Error('KCC wallet login is required.');
-        error.status = 401;
+        error.status = 403;
         throw error;
     }
     const profile = await clientApi.getKccUserInfo(token);
@@ -169,8 +169,26 @@ export const getWalletTasks = async (req, res) => {
             try {
                 token = await getUatTaskPreviewToken(req);
                 previewOnly = true;
-            } catch {
-                throw strictError;
+            } catch (previewError) {
+                console.warn('[KCC Tasks] UAT preview fallback failed:', {
+                    status: previewError.status || previewError.response?.status || null,
+                    reason: previewError.message || 'Unknown preview error',
+                    tokenValidationFailures: previewError.validationFailures || null
+                });
+                const safeReasons = [];
+                if (previewError.validationFailures?.length) {
+                    safeReasons.push(`token claim checks: ${previewError.validationFailures.join(', ')}`);
+                    if (previewError.status) safeReasons.push(`local token validator HTTP ${previewError.status}`);
+                }
+                const upstreamStatus = previewError.response?.status ||
+                    Number(previewError.message?.match(/\((\d{3})\)/)?.[1]) || null;
+                if (upstreamStatus) safeReasons.push(`UAT auth/provider HTTP ${upstreamStatus}`);
+                if (safeReasons.length === 0) safeReasons.push('UAT preview authentication/provider request failed');
+                const diagnostic = new Error(
+                    `KCC wallet session is invalid; UAT task preview failed (${safeReasons.join('; ')}).`
+                );
+                diagnostic.status = 403;
+                throw diagnostic;
             }
         }
         const response = await clientApi.getWalletTasks(token);
