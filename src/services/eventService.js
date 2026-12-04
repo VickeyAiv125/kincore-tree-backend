@@ -120,6 +120,14 @@ const budgetAmount = (value) => {
     return Number.isFinite(n) ? n : null;
 };
 
+const canonicalRsvpStatus = (value) => {
+    const normalized = String(value || '').trim().toLowerCase();
+    if (['going', 'accepted', 'joined', 'yes', 'attending'].includes(normalized)) return 'Going';
+    if (normalized === 'maybe') return 'Maybe';
+    if (['no', 'declined', 'not_going', 'cancelled', 'canceled'].includes(normalized)) return 'No';
+    return null;
+};
+
 /** Fields the app sends that are not part of the original events row. */
 const eventExtras = (raw = {}) => {
     const extras = {};
@@ -285,7 +293,32 @@ export const EventService = {
         const { data, error } = await query;
         if (error) throw error;
 
-        const normalized = data.map(event => this.normalizeEvent(event, userId));
+        let normalized = data.map(event => this.normalizeEvent(event, userId));
+
+        // Read the signed-in user's RSVP directly. This is the authoritative state
+        // used by the event detail screen after it is reopened.
+        if (userId && normalized.length) {
+            const eventIds = normalized.map((event) => event.id).filter(Boolean);
+            const { data: userRsvps, error: rsvpReadError } = await supabase
+                .from('event_rsvps')
+                .select('event_id, status')
+                .eq('user_id', userId)
+                .in('event_id', eventIds);
+            if (rsvpReadError) throw rsvpReadError;
+
+            const rsvpByEventId = new Map((userRsvps || []).map((rsvp) => [
+                rsvp.event_id,
+                canonicalRsvpStatus(rsvp.status)
+            ]));
+            normalized = normalized.map((event) => {
+                const response = rsvpByEventId.get(event.id) || null;
+                return {
+                    ...event,
+                    rsvp_status: response,
+                    status: response || (event.is_past ? 'Past' : 'Join Now')
+                };
+            });
+        }
 
         if (giftType === 'gift_exchange' || giftType === 'gift_swap' || giftType === 'gift' || normalized.some(e => e.include_gift_exchange)) {
             const { GiftExchangeService } = await import('./giftExchangeService.js');
@@ -329,10 +362,15 @@ export const EventService = {
         const eventEnd = event.end_date || event.start_date;
         const parsedEventEnd = eventEnd ? new Date(eventEnd) : null;
         const isPast = parsedEventEnd && !Number.isNaN(parsedEventEnd.getTime())
-            ? parsedEventEnd.getTime() < Date.now()
+            ? parsedEventEnd.getTime() <= Date.now()
             : false;
         const inviteMethods = parseMaybeJson(event.invite_methods);
-        const userRsvp = userId ? rsvps.find(r => r.user_id === userId)?.status : null;
+        const userRsvp = userId
+            ? canonicalRsvpStatus(rsvps.find(r => r.user_id === userId)?.status)
+            : null;
+        const goingRsvps = rsvps.filter(r => canonicalRsvpStatus(r.status) === 'Going');
+        const maybeRsvps = rsvps.filter(r => canonicalRsvpStatus(r.status) === 'Maybe');
+        const declinedRsvps = rsvps.filter(r => canonicalRsvpStatus(r.status) === 'No');
         const safeEvent = { ...event };
         delete safeEvent.gift_invite_code;
 
@@ -346,16 +384,16 @@ export const EventService = {
             date: d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }),
             time: event.event_time || d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
             status: userId ? (userRsvp || (isPast ? 'Past' : 'Join Now')) : 'Upcoming',
-            members: rsvps
-                .filter(r => r.status === 'going' || r.status === 'accepted')
+            rsvp_status: userRsvp,
+            members: goingRsvps
                 .map(r => ({
                     avatar_url: r.users?.avatar_url,
                     name: r.users ? `${r.users.first_name} ${r.users.last_name}` : 'Member'
                 })),
-            going_count: rsvps.filter(r => r.status === 'going' || r.status === 'accepted').length,
-            maybe_count: rsvps.filter(r => r.status === 'maybe').length,
-            declined_count: rsvps.filter(r => r.status === 'declined').length,
-            participant_count: rsvps.filter(r => r.status === 'going' || r.status === 'accepted').length,
+            going_count: goingRsvps.length,
+            maybe_count: maybeRsvps.length,
+            declined_count: declinedRsvps.length,
+            participant_count: goingRsvps.length,
             hosted_by: event.creator ? `${event.creator.first_name} ${event.creator.last_name}` : (event.family?.name || 'Family'),
             host_avatar: event.creator?.avatar_url || '',
             image_url: event.cover_image || event.cover_photo_url || '',
@@ -631,6 +669,12 @@ export const EventService = {
     },
 
     async rsvpEvent(eventId, userId, status) {
+        const normalizedStatus = canonicalRsvpStatus(status);
+        if (!normalizedStatus) {
+            const error = new Error('RSVP status must be Going, Maybe, or No');
+            error.statusCode = 400;
+            throw error;
+        }
         const { data: event, error: eventError } = await supabase
             .from('events')
             .select('start_date, end_date')
@@ -646,7 +690,7 @@ export const EventService = {
 
         const eventEnd = event.end_date || event.start_date;
         const eventEndTime = eventEnd ? new Date(eventEnd).getTime() : Number.NaN;
-        if (Number.isFinite(eventEndTime) && eventEndTime < Date.now()) {
+        if (Number.isFinite(eventEndTime) && eventEndTime <= Date.now()) {
             const error = new Error('This event has already ended');
             error.statusCode = 409;
             throw error;
@@ -657,7 +701,7 @@ export const EventService = {
             .upsert([{
                 event_id: eventId,
                 user_id: userId,
-                status,
+                status: normalizedStatus,
                 responded_at: new Date().toISOString()
             }], { onConflict: 'event_id,user_id' })
             .select()
@@ -665,7 +709,7 @@ export const EventService = {
 
         if (error) throw error;
 
-        const joined = ['going', 'accepted', 'joined', 'yes', 'attending'].includes(String(status || '').toLowerCase());
+        const joined = normalizedStatus === 'Going';
         if (joined) {
             try {
                 const { GiftExchangeService } = await import('./giftExchangeService.js');

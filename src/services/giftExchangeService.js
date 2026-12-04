@@ -800,22 +800,34 @@ export const GiftExchangeService = {
         if (!giftEvents.length) return events;
 
         const ids = giftEvents.map((e) => e.id);
-        const [legacyDrawIds, { data: joined, error }] = await Promise.all([
+        const [legacyDrawIds, joinedResult, rsvpResult] = await Promise.all([
             completedLegacyDrawIds(giftEvents),
             userId
                 ? supabase.from('gift_exchange_participants')
                     .select('event_id')
                     .eq('user_id', userId)
                     .in('event_id', ids)
-                : { data: [] }
+                : Promise.resolve({ data: [], error: null }),
+            userId
+                ? supabase.from('event_rsvps')
+                    .select('event_id, status')
+                    .eq('user_id', userId)
+                    .in('event_id', ids)
+                : Promise.resolve({ data: [], error: null })
         ]);
 
-        if (error) {
-            // Table may not exist until migration is applied
-            console.warn('[GiftExchange] enrichGiftFlags:', error.message);
-        }
+        // Do not silently tell the app that the user has not joined when the
+        // membership read failed. Surface the data/API problem instead.
+        if (joinedResult.error) throw joinedResult.error;
+        if (rsvpResult.error) throw rsvpResult.error;
 
-        const joinedSet = new Set((joined || []).map((j) => j.event_id));
+        const joinedSet = new Set((joinedResult.data || []).map((row) => row.event_id));
+        for (const rsvp of rsvpResult.data || []) {
+            const status = String(rsvp.status || '').trim().toLowerCase();
+            if (['going', 'accepted', 'joined', 'yes', 'attending'].includes(status)) {
+                joinedSet.add(rsvp.event_id);
+            }
+        }
 
         return events.map((e) => {
             if (!e.include_gift_exchange) return e;
