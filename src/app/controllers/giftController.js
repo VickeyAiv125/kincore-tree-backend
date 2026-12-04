@@ -1,6 +1,7 @@
 import { GiftExchangeService, GIFT_STATUSES } from '../../services/giftExchangeService.js';
 import { supabase } from '../../config/supabaseClient.js';
 import { logActivity } from '../../utils/logger.js';
+import { uploadPrivateFile, BUCKETS } from '../../config/storageClient.js';
 
 /**
  * Setup / update gift-exchange settings on the event (legacy + new fields).
@@ -18,7 +19,12 @@ export const setupGiftExchange = async (req, res) => {
             gift_deadline,
             exclude_same_household,
             notes,
-            anonymous_mode
+            anonymous_mode,
+            gift_budget_min,
+            gift_budget_max,
+            delivery_mode,
+            allow_redraw,
+            kcc_budget
         } = req.body;
 
         const { data: event, error: eError } = await supabase
@@ -33,8 +39,20 @@ export const setupGiftExchange = async (req, res) => {
         }
 
         let budgetLabel = budget || null;
-        if (!budgetLabel && (budget_min != null || budget_max != null)) {
-            budgetLabel = `$${budget_min || 0} - $${budget_max || 0}`;
+        const rawMin = gift_budget_min ?? budget_min;
+        const rawMax = gift_budget_max ?? budget_max;
+        const numericMin = rawMin == null || rawMin === '' ? null : Number(rawMin);
+        const numericMax = rawMax == null || rawMax === '' ? null : Number(rawMax);
+        const numericKcc = kcc_budget == null || kcc_budget === '' ? null : Number(kcc_budget);
+        if ([numericMin, numericMax, numericKcc].some((value) => value != null && (!Number.isFinite(value) || value < 0))
+            || (numericMin != null && numericMax != null && numericMin > numericMax)) {
+            return res.status(400).json({ error: 'Enter a valid gift budget range and KCC budget.' });
+        }
+        if (delivery_mode && !['online', 'mail', 'digital'].includes(delivery_mode)) {
+            return res.status(400).json({ error: 'Delivery mode must be online, mail or digital.' });
+        }
+        if (!budgetLabel && (rawMin != null || rawMax != null)) {
+            budgetLabel = `$${rawMin || 0} - $${rawMax || 0}`;
         }
 
         const patch = {
@@ -44,6 +62,11 @@ export const setupGiftExchange = async (req, res) => {
             gift_deadline: gift_deadline || null,
             exclude_same_household: exclude_same_household === true || exclude_same_household === 'true'
         };
+        if (gift_budget_min !== undefined || budget_min !== undefined) patch.gift_budget_min = numericMin;
+        if (gift_budget_max !== undefined || budget_max !== undefined) patch.gift_budget_max = numericMax;
+        if (Object.prototype.hasOwnProperty.call(req.body, 'delivery_mode')) patch.delivery_mode = delivery_mode || null;
+        if (Object.prototype.hasOwnProperty.call(req.body, 'allow_redraw')) patch.gift_allow_redraw = allow_redraw === true || allow_redraw === 'true';
+        if (Object.prototype.hasOwnProperty.call(req.body, 'kcc_budget')) patch.gift_kcc_budget = numericKcc;
 
         const { data: updated, error } = await supabase
             .from('events')
@@ -54,12 +77,22 @@ export const setupGiftExchange = async (req, res) => {
 
         if (error) throw error;
 
+        await supabase.from('gift_exchange_audit_log').insert({
+            event_id: eventId,
+            actor_user_id: user.id,
+            action: 'gift_exchange_settings_updated',
+            details: {
+                delivery_mode: delivery_mode || null,
+                allow_redraw: allow_redraw === true || allow_redraw === 'true'
+            }
+        });
+
         // Keep legacy secret_santa_exchanges in sync when that table exists
         try {
             await supabase.from('secret_santa_exchanges').upsert({
                 event_id: eventId,
-                budget_min: budget_min ?? 0,
-                budget_max: budget_max ?? 0,
+                budget_min: numericMin ?? rawMin ?? 0,
+                budget_max: numericMax ?? rawMax ?? 0,
                 gift_deadline: gift_deadline || null,
                 notes: notes || null,
                 anonymous_mode: anonymous_mode !== false
@@ -148,9 +181,75 @@ export const runDrawing = async (req, res) => {
         const { id: eventId } = req.params;
         const result = await GiftExchangeService.draw({
             eventId,
-            actorId: req.user.id
+            actorId: req.user.id,
+            redraw: req.body?.redraw === true || req.body?.redraw === 'true'
         });
         res.json(result);
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
+    }
+};
+
+export const getGiftInvite = async (req, res) => {
+    try {
+        const code = await GiftExchangeService.getOrCreateInviteCode(req.params.id, req.user.id);
+        res.json({ code, invite_link: `kincore://gift-exchange/join?code=${encodeURIComponent(code)}` });
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
+    }
+};
+
+export const joinGiftExchangeByCode = async (req, res) => {
+    try {
+        const participant = await GiftExchangeService.joinByInviteCode({
+            code: req.params.code,
+            userId: req.user.id,
+            preferences: req.body?.preferences
+        });
+        res.status(201).json({ message: 'Joined gift exchange successfully', participant });
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
+    }
+};
+
+export const updateGiftProof = async (req, res) => {
+    try {
+        if (!req.file) return res.status(400).json({ error: 'Choose an image proof to upload.' });
+        if (!req.file.mimetype?.startsWith('image/')) return res.status(400).json({ error: 'Gift proof must be an image.' });
+        if (req.file.size > 10 * 1024 * 1024) return res.status(413).json({ error: 'Gift proof image must be 10 MB or smaller.' });
+        await GiftExchangeService.assertGiftProofEligible({ eventId: req.params.id, userId: req.user.id });
+        const safeName = req.file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
+        const proofPath = `${req.params.id}/${req.user.id}/${Date.now()}-${safeName}`;
+        await uploadPrivateFile(BUCKETS.GIFT_PROOFS, proofPath, req.file.buffer, req.file.mimetype);
+        const proof = await GiftExchangeService.updateGiftProof({
+            eventId: req.params.id, userId: req.user.id, proofPath
+        });
+        res.json({
+            gift_status: proof.gift_status,
+            gift_proof_uploaded: Boolean(proof.gift_proof_url),
+            gift_proof_uploaded_at: proof.gift_proof_uploaded_at
+        });
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
+    }
+};
+
+export const listGiftRelayMessages = async (req, res) => {
+    try {
+        res.json({ messages: await GiftExchangeService.listRelayMessages({ eventId: req.params.id, userId: req.user.id }) });
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
+    }
+};
+
+export const sendGiftRelayMessage = async (req, res) => {
+    try {
+        const data = await GiftExchangeService.sendRelayMessage({
+            eventId: req.params.id, userId: req.user.id, message: req.body?.message,
+            recipientUserId: req.body?.recipient_user_id,
+            partnerType: req.body?.partner_type || 'recipient'
+        });
+        res.status(201).json(data);
     } catch (err) {
         res.status(err.status || 500).json({ error: err.message });
     }

@@ -28,7 +28,8 @@ export const BUCKETS = {
     MEDIA: 'media',
     STORIES: 'stories',
     AVATARS: 'avatars',
-    REPORTS: 'reports'
+    REPORTS: 'reports',
+    GIFT_PROOFS: 'gift-proofs'
 };
 
 /**
@@ -40,12 +41,29 @@ async function ensureBucket(bucket) {
     const exists = buckets?.some(b => b.name === bucket);
     if (!exists) {
         const { error } = await storageClient.storage.createBucket(bucket, {
-            public: bucket !== 'reports' // reports = private, all others = public
+            public: bucket !== 'reports' && bucket !== 'gift-proofs' // proofs are private
         });
         if (error && !error.message.includes('already exists')) {
             throw new Error(`Failed to create bucket "${bucket}": ${error.message}`);
         }
     }
+}
+
+export async function uploadPrivateFile(bucket, path, buffer, mimeType) {
+    await ensureBucket(bucket);
+    if (bucket === BUCKETS.GIFT_PROOFS) {
+        const { data: buckets } = await storageClient.storage.listBuckets();
+        const configured = buckets?.find((item) => item.name === bucket);
+        if (configured?.public === true) {
+            throw new Error('The gift-proofs storage bucket exists but is public. Set it to private in Supabase Storage before uploading proof.');
+        }
+    }
+    const { error } = await storageClient.storage.from(bucket).upload(path, buffer, {
+        contentType: mimeType,
+        upsert: true
+    });
+    if (error) throw new Error(`Private storage upload failed: ${error.message}`);
+    return path;
 }
 
 /**

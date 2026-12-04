@@ -1,5 +1,6 @@
 import { supabase } from '../config/supabaseClient.js';
 import { createNotification } from '../shared/controllers/notificationController.js';
+import { randomBytes } from 'node:crypto';
 
 export const GIFT_STATUSES = ['Not Started', 'Purchased', 'Shipped', 'Delivered'];
 
@@ -264,6 +265,49 @@ export const GiftExchangeService = {
         }
     },
 
+    async getOrCreateInviteCode(eventId, actorId) {
+        const event = await this.getEventOrThrow(eventId);
+        await this.assertGiftExchangeEnabled(event);
+        if (actorId !== event.creator_id) {
+            const { data: membership } = await supabase.from('family_memberships')
+                .select('role').eq('family_space_id', event.family_space_id)
+                .eq('user_id', actorId).maybeSingle();
+            if (!['owner', 'admin', 'family-admin', 'co-admin'].includes(String(membership?.role || '').toLowerCase())) {
+                const err = new Error('Only event or family admins can create an invite link');
+                err.status = 403;
+                throw err;
+            }
+        }
+        if (event.gift_invite_code) return event.gift_invite_code;
+
+        // Retry on the very unlikely unique collision; never rotate an existing code.
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+            const code = randomBytes(9).toString('base64url');
+            const { data, error } = await supabase.from('events')
+                .update({ gift_invite_code: code }).eq('id', eventId)
+                .is('gift_invite_code', null).select('gift_invite_code').maybeSingle();
+            if (!error && data?.gift_invite_code) return data.gift_invite_code;
+            if (error && !/duplicate key|unique/i.test(error.message || '')) throw error;
+            const latest = await this.getEventOrThrow(eventId);
+            if (latest.gift_invite_code) return latest.gift_invite_code;
+        }
+        const err = new Error('Could not create an invite code. Please try again.');
+        err.status = 500;
+        throw err;
+    },
+
+    async joinByInviteCode({ code, userId, preferences }) {
+        const { data: event, error } = await supabase.from('events')
+            .select('id').eq('gift_invite_code', String(code || '').trim()).maybeSingle();
+        if (error) throw error;
+        if (!event) {
+            const err = new Error('Gift exchange invite link is invalid or expired');
+            err.status = 404;
+            throw err;
+        }
+        return this.join({ eventId: event.id, userId, preferences });
+    },
+
     async join({ eventId, userId, preferences }) {
         const event = await this.getEventOrThrow(eventId);
         await this.assertGiftExchangeEnabled(event);
@@ -297,10 +341,13 @@ export const GiftExchangeService = {
             .single();
 
         if (error) throw error;
+        await supabase.from('gift_exchange_audit_log').insert({
+            event_id: eventId, actor_user_id: userId, action: 'participant_joined', details: {}
+        });
         return data;
     },
 
-    async draw({ eventId, actorId }) {
+    async draw({ eventId, actorId, redraw = false }) {
         const event = await this.getEventOrThrow(eventId);
         await this.assertGiftExchangeEnabled(event);
 
@@ -326,9 +373,15 @@ export const GiftExchangeService = {
             throw err;
         }
 
-        if (await isPairingDrawCompleted(event)) {
+        const alreadyDrawn = await isPairingDrawCompleted(event);
+        if (alreadyDrawn && !redraw) {
             const err = new Error('Drawing already completed for this event');
             err.status = 400;
+            throw err;
+        }
+        if (alreadyDrawn && !toBool(event.gift_allow_redraw)) {
+            const err = new Error('Redrawing is disabled for this gift exchange');
+            err.status = 403;
             throw err;
         }
 
@@ -368,11 +421,26 @@ export const GiftExchangeService = {
             if (uErr) throw uErr;
         }
 
+        if (alreadyDrawn) {
+            // A redraw intentionally resets progress/proof because the recipient changed.
+            const { error: resetError } = await supabase.from('gift_exchange_participants')
+                .update({ gift_status: 'Not Started', gift_proof_url: null, gift_proof_uploaded_at: null })
+                .eq('event_id', eventId);
+            if (resetError) throw resetError;
+        }
+
         const { error: eErr } = await supabase
             .from('events')
             .update({ gift_draw_completed: true })
             .eq('id', eventId);
         if (eErr) throw eErr;
+
+        await supabase.from('gift_exchange_audit_log').insert({
+            event_id: eventId,
+            actor_user_id: actorId || null,
+            action: alreadyDrawn ? 'pairing_redrawn' : 'pairing_drawn',
+            details: { total_pairs: pairs.length }
+        });
 
         for (const userId of userIds) {
             try {
@@ -408,6 +476,7 @@ export const GiftExchangeService = {
             .select(`
                 gift_status,
                 preferences,
+                gift_proof_url,
                 recipient:users!gift_exchange_participants_recipient_id_fkey(
                     id, first_name, last_name, avatar_url
                 )
@@ -477,6 +546,7 @@ export const GiftExchangeService = {
             recipient_avatar: r.avatar_url || null,
             preferences: recipientPrefs?.preferences || null,
             gift_status: row.gift_status || 'Not Started',
+            gift_proof_uploaded: Boolean(row.gift_proof_url),
             gift_giver_name: giftGiver
                 ? `${giftGiver.first_name || ''} ${giftGiver.last_name || ''}`.trim() || 'Family member'
                 : null,
@@ -520,6 +590,13 @@ export const GiftExchangeService = {
             throw err;
         }
 
+        await supabase.from('gift_exchange_audit_log').insert({
+            event_id: eventId,
+            actor_user_id: userId,
+            action: 'gift_status_updated',
+            details: { status: normalized }
+        });
+
         let feed_post = null;
         const shouldPostSummary = toBool(triggerFeedSummary) && normalized === 'Delivered';
         if (shouldPostSummary) {
@@ -531,6 +608,124 @@ export const GiftExchangeService = {
         }
 
         return { ...data, feed_post };
+    },
+
+    async updateGiftProof({ eventId, userId, proofPath }) {
+        const path = String(proofPath || '').trim();
+        if (!path.startsWith(`${eventId}/${userId}/`) || path.length > 512) {
+            const err = new Error('Invalid gift proof storage path');
+            err.status = 400;
+            throw err;
+        }
+        const { data, error } = await supabase.from('gift_exchange_participants')
+            .update({ gift_proof_url: path, gift_proof_uploaded_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+            .eq('event_id', eventId).eq('user_id', userId)
+            .not('recipient_id', 'is', null)
+            .select('gift_status, gift_proof_url, gift_proof_uploaded_at').maybeSingle();
+        if (error) throw error;
+        if (!data) {
+            const err = new Error('You need an active gift assignment before uploading proof');
+            err.status = 404;
+            throw err;
+        }
+        await supabase.from('gift_exchange_audit_log').insert({
+            event_id: eventId, actor_user_id: userId, action: 'gift_proof_uploaded', details: {}
+        });
+        return data;
+    },
+
+    async assertGiftProofEligible({ eventId, userId }) {
+        const event = await this.getEventOrThrow(eventId);
+        await this.assertGiftExchangeEnabled(event);
+        if (!(await isPairingDrawCompleted(event))) {
+            const err = new Error('Gift proof is available after the draw');
+            err.status = 409;
+            throw err;
+        }
+        const { data, error } = await supabase.from('gift_exchange_participants')
+            .select('recipient_id').eq('event_id', eventId).eq('user_id', userId).maybeSingle();
+        if (error) throw error;
+        if (!data?.recipient_id || data.recipient_id === userId) {
+            const err = new Error('You need an active gift assignment before uploading proof');
+            err.status = 404;
+            throw err;
+        }
+    },
+
+    async getRelayPartners(eventId, userId) {
+        const { data: own, error } = await supabase.from('gift_exchange_participants')
+            .select('user_id, recipient_id').eq('event_id', eventId).eq('user_id', userId).maybeSingle();
+        if (error) throw error;
+        if (!own?.recipient_id) {
+            const err = new Error('Relayed messaging is available after the gift draw');
+            err.status = 409;
+            throw err;
+        }
+        const { data: giver, error: giverError } = await supabase.from('gift_exchange_participants')
+            .select('user_id').eq('event_id', eventId).eq('recipient_id', userId).maybeSingle();
+        if (giverError) throw giverError;
+        return new Set([own.recipient_id, ...(giver?.user_id ? [giver.user_id] : [])]);
+    },
+
+    async listRelayMessages({ eventId, userId }) {
+        const partners = await this.getRelayPartners(eventId, userId);
+        const { data: ownAssignment, error: ownError } = await supabase.from('gift_exchange_participants')
+            .select('recipient_id').eq('event_id', eventId).eq('user_id', userId).maybeSingle();
+        if (ownError) throw ownError;
+        const { data: giverAssignment, error: giverError } = await supabase.from('gift_exchange_participants')
+            .select('user_id').eq('event_id', eventId).eq('recipient_id', userId).maybeSingle();
+        if (giverError) throw giverError;
+        const { data, error } = await supabase.from('gift_exchange_messages')
+            .select('id, sender_user_id, recipient_user_id, message, created_at')
+            .eq('event_id', eventId)
+            .order('created_at', { ascending: true })
+            .limit(500);
+        if (error) throw error;
+        return (data || []).filter((row) =>
+            (row.sender_user_id === userId && partners.has(row.recipient_user_id))
+            || (row.recipient_user_id === userId && partners.has(row.sender_user_id))
+        ).map((row) => {
+            const otherUserId = row.sender_user_id === userId ? row.recipient_user_id : row.sender_user_id;
+            return {
+                id: row.id,
+                message: row.message,
+                created_at: row.created_at,
+                direction: row.sender_user_id === userId ? 'sent' : 'received',
+                partner_type: otherUserId === ownAssignment?.recipient_id
+                    ? 'recipient'
+                    : (otherUserId === giverAssignment?.user_id ? 'giver' : 'recipient')
+            };
+        });
+    },
+
+    async sendRelayMessage({ eventId, userId, message, recipientUserId, partnerType = 'recipient' }) {
+        const text = String(message || '').trim();
+        if (!text || text.length > 2000) {
+            const err = new Error('Message must be between 1 and 2000 characters');
+            err.status = 400;
+            throw err;
+        }
+        const partners = await this.getRelayPartners(eventId, userId);
+        let targetId = recipientUserId || [...partners][0];
+        if (!recipientUserId && partnerType === 'giver') {
+            const { data: giver, error: giverError } = await supabase.from('gift_exchange_participants')
+                .select('user_id').eq('event_id', eventId).eq('recipient_id', userId).maybeSingle();
+            if (giverError) throw giverError;
+            targetId = giver?.user_id;
+        }
+        if (!partners.has(targetId)) {
+            const err = new Error('Messages can only be relayed to your assigned gift partner');
+            err.status = 403;
+            throw err;
+        }
+        const { data, error } = await supabase.from('gift_exchange_messages').insert({
+            event_id: eventId, sender_user_id: userId, recipient_user_id: targetId, message: text
+        }).select('id, message, created_at').single();
+        if (error) throw error;
+        await supabase.from('gift_exchange_audit_log').insert({
+            event_id: eventId, actor_user_id: userId, action: 'relay_message_sent', details: {}
+        });
+        return { ...data, direction: 'sent' };
     },
 
     /**

@@ -8,9 +8,14 @@ import {
     getMyRecipient,
     getMyPairing,
     updateGiftStatus,
-    updateWishlist
+    updateWishlist,
+    getGiftInvite,
+    updateGiftProof,
+    listGiftRelayMessages,
+    sendGiftRelayMessage
 } from '../controllers/giftController.js';
 import { authMiddleware } from '../../middleware/authMiddleware.js';
+import { upload } from '../../shared/controllers/mediaController.js';
 
 const router = express.Router({ mergeParams: true }); // :id from /api/events/:id/gift-exchange
 
@@ -28,6 +33,12 @@ router.post('/winner', authMiddleware, spinGiftWheel);
 
 // POST /api/events/:id/gift-exchange/draw
 router.post('/draw', authMiddleware, runDrawing);
+
+// Invite codes can be shared out of band; the authenticated user must still join.
+router.get('/invite', authMiddleware, getGiftInvite);
+router.post('/proof', authMiddleware, upload.single('file'), updateGiftProof);
+router.get('/messages', authMiddleware, listGiftRelayMessages);
+router.post('/messages', authMiddleware, sendGiftRelayMessage);
 
 // GET /api/events/:id/gift-exchange/my-recipient
 router.get('/my-recipient', authMiddleware, getMyRecipient);

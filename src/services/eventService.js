@@ -123,6 +123,17 @@ const budgetAmount = (value) => {
 /** Fields the app sends that are not part of the original events row. */
 const eventExtras = (raw = {}) => {
     const extras = {};
+    const numericSetting = (key) => {
+        if (raw[key] === undefined) return undefined;
+        if (raw[key] === null || raw[key] === '') return null;
+        const value = Number(raw[key]);
+        if (!Number.isFinite(value) || value < 0) {
+            const err = new Error(`${key} must be a non-negative number`);
+            err.status = 400;
+            throw err;
+        }
+        return value;
+    };
     if (raw.holiday_tag !== undefined) {
         extras.holiday_tag = String(raw.holiday_tag || '').trim() || null;
     }
@@ -130,6 +141,26 @@ const eventExtras = (raw = {}) => {
     if (raw.currency !== undefined) extras.currency = raw.currency || null;
     if (raw.join_deadline !== undefined) extras.join_deadline = raw.join_deadline || null;
     if (raw.gift_theme !== undefined) extras.gift_theme = raw.gift_theme || null;
+    const minBudget = numericSetting('gift_budget_min');
+    const maxBudget = numericSetting('gift_budget_max');
+    const kccBudget = numericSetting('gift_kcc_budget');
+    if (minBudget !== undefined) extras.gift_budget_min = minBudget;
+    if (maxBudget !== undefined) extras.gift_budget_max = maxBudget;
+    if (minBudget != null && maxBudget != null && minBudget > maxBudget) {
+        const err = new Error('gift_budget_min cannot be greater than gift_budget_max');
+        err.status = 400;
+        throw err;
+    }
+    if (kccBudget !== undefined) extras.gift_kcc_budget = kccBudget;
+    if (raw.delivery_mode !== undefined) {
+        if (raw.delivery_mode && !['online', 'mail', 'digital'].includes(raw.delivery_mode)) {
+            const err = new Error('delivery_mode must be online, mail or digital');
+            err.status = 400;
+            throw err;
+        }
+        extras.delivery_mode = raw.delivery_mode || null;
+    }
+    if (raw.allow_redraw !== undefined) extras.gift_allow_redraw = toBool(raw.allow_redraw);
     if (raw.keep_givers_secret !== undefined) extras.keep_givers_secret = toBool(raw.keep_givers_secret);
     if (raw.custom_exclusions !== undefined) {
         const custom = parseMaybeJson(raw.custom_exclusions);
@@ -302,9 +333,11 @@ export const EventService = {
             : false;
         const inviteMethods = parseMaybeJson(event.invite_methods);
         const userRsvp = userId ? rsvps.find(r => r.user_id === userId)?.status : null;
+        const safeEvent = { ...event };
+        delete safeEvent.gift_invite_code;
 
         return {
-            ...event,
+            ...safeEvent,
             ...ritualData,
             description,
             holiday_tag: event.holiday_tag || inviteMethods?.holiday_tag || null,
@@ -335,11 +368,16 @@ export const EventService = {
                 || event.invite_methods?.participation_scope
                 || event.audience
                 || null,
+            currency: event.currency || inviteMethods?.currency || null,
             budget: event.budget || null,
             draw_date: event.draw_date || null,
             gift_deadline: event.gift_deadline || null,
+            gift_budget_min: event.gift_budget_min ?? inviteMethods?.gift_budget_min ?? null,
+            gift_budget_max: event.gift_budget_max ?? inviteMethods?.gift_budget_max ?? null,
+            delivery_mode: event.delivery_mode || inviteMethods?.delivery_mode || null,
+            gift_allow_redraw: toBool(event.gift_allow_redraw ?? inviteMethods?.gift_allow_redraw),
+            gift_kcc_budget: event.gift_kcc_budget ?? inviteMethods?.gift_kcc_budget ?? null,
             timezone: event.timezone || event.invite_methods?.timezone || null,
-            currency: event.currency || event.invite_methods?.currency || null,
             join_deadline: event.join_deadline || event.rsvp_deadline || event.invite_methods?.join_deadline || null,
             gift_theme: event.gift_theme || event.invite_methods?.gift_theme || null,
             keep_givers_secret: event.keep_givers_secret != null
