@@ -1,5 +1,18 @@
+import { randomUUID } from 'node:crypto';
 import { supabase } from '../../config/supabaseClient.js';
 import { uploadFile, BUCKETS } from '../../config/storageClient.js';
+
+const STORY_TEXT_LIMIT = 1000;
+const isUuid = value => typeof value === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+
+async function hasStoryAccess(userId, familyId) {
+    const { data, error } = await supabase.from('family_memberships')
+        .select('status').eq('user_id', userId).eq('family_space_id', familyId).maybeSingle();
+    if (error) throw error;
+    return Boolean(data && (!data.status || data.status === 'active'));
+}
+
 
 /**
  * Fetch all active stories in the family space.
@@ -8,6 +21,10 @@ import { uploadFile, BUCKETS } from '../../config/storageClient.js';
 export const getStories = async (req, res) => {
     try {
         const { family_space_id } = req.query;
+        if (!isUuid(family_space_id)) return res.status(400).json({ error: 'A valid family space is required.' });
+        if (!await hasStoryAccess(req.user.id, family_space_id)) {
+            return res.status(403).json({ error: 'This family’s stories require an active membership.' });
+        }
         const now = new Date().toISOString();
 
         const { data, error } = await supabase
@@ -32,7 +49,7 @@ export const getStories = async (req, res) => {
  * Stories bucket is separate from media (ephemeral storage policy).
  *
  * Accepts multipart/form-data:
- *   file            (required) — image or short video
+ *   file            (optional) — an image or short video, or submit text_content
  *   family_space_id (required)
  *   text_content    (optional) — text overlay
  *   visibility      (optional, default: 'family')
@@ -43,7 +60,18 @@ export const createStory = async (req, res) => {
         const { family_space_id, text_content, visibility, duration_hours } = req.body;
         const { user } = req;
 
-        if (!family_space_id) return res.status(400).json({ error: 'family_space_id is required' });
+        if (!isUuid(family_space_id)) return res.status(400).json({ error: 'A valid family space is required.' });
+        if (text_content != null && (typeof text_content !== 'string' || text_content.trim().length > STORY_TEXT_LIMIT)) {
+            return res.status(400).json({ error: 'Story text must be 1,000 characters or fewer.' });
+        }
+        const storyText = text_content?.trim() || null;
+        if (!req.file && !storyText) return res.status(400).json({ error: 'Add text or a photo to your story.' });
+        if (req.file && !/^(image|video)\//.test(req.file.mimetype)) {
+            return res.status(400).json({ error: 'Story media must be a photo or video.' });
+        }
+        if (!await hasStoryAccess(user.id, family_space_id)) {
+            return res.status(403).json({ error: 'An active family membership is required to share a story.' });
+        }
 
         let media_url = null;
         let media_type = 'text';
@@ -51,13 +79,13 @@ export const createStory = async (req, res) => {
         // Upload file to stories bucket if provided
         if (req.file) {
             const ext = req.file.originalname.split('.').pop().toLowerCase();
-            const path = `${family_space_id}/${user.id}-${Date.now()}.${ext}`;
+            const path = `${family_space_id}/${user.id}-${randomUUID()}.${ext}`;
             media_url = await uploadFile(BUCKETS.STORIES, path, req.file.buffer, req.file.mimetype);
             media_type = req.file.mimetype.startsWith('video') ? 'video' : 'image';
         }
 
         // Expiry: 24h default, max 72h (Family Admin configurable per PRD 13A.2)
-        const hours = Math.min(parseInt(duration_hours) || 24, 72);
+        const hours = Math.max(1, Math.min(parseInt(duration_hours, 10) || 24, 72));
         const expiresAt = new Date(Date.now() + hours * 60 * 60 * 1000).toISOString();
 
         const { data, error } = await supabase
@@ -67,7 +95,7 @@ export const createStory = async (req, res) => {
                 family_space_id,
                 media_url,
                 media_type,
-                text_content: text_content || null,
+                text_content: storyText,
                 visibility: visibility || 'family',
                 expires_at: expiresAt
             })

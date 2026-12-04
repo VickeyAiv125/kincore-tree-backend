@@ -349,7 +349,7 @@ CREATE TABLE IF NOT EXISTS public.stories (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID REFERENCES public.users(id) ON DELETE CASCADE,
     family_space_id UUID REFERENCES public.family_spaces(id) ON DELETE CASCADE,
-    media_url VARCHAR(500) NOT NULL,
+    media_url VARCHAR(500),
     media_type VARCHAR(20) NOT NULL,
     text_content TEXT,
     visibility VARCHAR(20) DEFAULT 'family',
