@@ -133,9 +133,19 @@ export const publicPostAllowed = space =>
     Boolean(space && space.status !== 'suspended' &&
         (space.settings?.allow_public_posts ?? ['public', 'listed on marketplace'].includes(String(space.visibility).toLowerCase())) === true);
 
+export const canManagePost = (post, context) => {
+    if (!post || !context) return false;
+    if (post.user_id === context.userId) return true;
+    if (context.moderatedFamilies?.has(post.family_space_id)) return true;
+    return post.visibility === 'branch'
+        && Boolean(post.audience_branch_id)
+        && context.branchModerators?.get(post.family_space_id) === post.audience_branch_id;
+};
+
 export const canUserSeePost = (post, context) => {
     if (!post || post.deleted_at) return false;
     const { userId, memberships, spaces, connections } = context;
+    if (post.hidden_at && !canManagePost(post, context)) return false;
     const space = spaces.get(post.family_space_id);
     if (!space || space.status === 'suspended') return false;
     if (post.user_id === userId) return true;
@@ -164,6 +174,7 @@ export const canUserSeePost = (post, context) => {
 
 export const canUserCommentOnPost = (post, context) => {
     if (!canUserSeePost(post, context)) return false;
+    if (post.comments_locked === true) return false;
     if (post.user_id === context.userId) return true;
     switch (String(post.comment_permission || 'audience').toLowerCase()) {
     case 'audience':

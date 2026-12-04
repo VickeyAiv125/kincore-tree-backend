@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { canUserSeePost, canUserCommentOnPost, parsePostSettingsBody, publicPostAllowed, settingsFromPost } from '../src/utils/postSettings.js';
+import { canManagePost, canUserSeePost, canUserCommentOnPost, parsePostSettingsBody, publicPostAllowed, settingsFromPost } from '../src/utils/postSettings.js';
 
 const author = 'author';
 const origin = 'origin';
@@ -11,7 +11,7 @@ const south = 'south';
 
 const post = { user_id: author, family_space_id: origin, audience_branch_id: north, audience_family_ids: [selected] };
 function viewer({ userId = 'reader', memberOf, branch, visibility = 'private', status = 'active',
-    selectedStatus = 'active', confirmed = true } = {}) {
+    selectedStatus = 'active', confirmed = true, moderatedFamilies = new Set(), branchModerators = new Map() } = {}) {
     return {
         userId,
         memberships: new Map(memberOf ? [[memberOf, { branch_id: branch }]] : []),
@@ -20,7 +20,9 @@ function viewer({ userId = 'reader', memberOf, branch, visibility = 'private', s
             [selected, { status: selectedStatus }],
             [excluded, { status: 'active' }]
         ]),
-        connections: new Map([[origin, new Set(confirmed ? [selected, excluded] : [])]])
+        connections: new Map([[origin, new Set(confirmed ? [selected, excluded] : [])]]),
+        moderatedFamilies,
+        branchModerators
     };
 }
 
@@ -60,6 +62,34 @@ test('comment permissions never allow comments on hidden posts', () => {
     assert.equal(canUserCommentOnPost({ ...post, comment_permission: 'audience' }, viewer()), false);
     assert.equal(canUserCommentOnPost({ ...post, comment_permission: 'audience' }, viewer({ memberOf: origin })), true);
     assert.equal(canUserCommentOnPost({ ...post, comment_permission: 'author_only' }, viewer({ memberOf: origin })), false);
+    assert.equal(canUserCommentOnPost({ ...post, comments_locked: true }, viewer({ userId: author })), false);
+});
+
+test('authors and family moderators can manage posts; ordinary viewers cannot', () => {
+    const moderator = viewer({ moderatedFamilies: new Set([origin]) });
+    const reader = viewer({ memberOf: origin });
+    assert.equal(canManagePost(post, viewer({ userId: author })), true);
+    assert.equal(canManagePost(post, moderator), true);
+    assert.equal(canManagePost(post, reader), false);
+});
+
+test('hidden posts stay visible to their author and moderators only', () => {
+    const hidden = { ...post, hidden_at: '2026-12-05T00:00:00Z', visibility: 'family' };
+    assert.equal(canUserSeePost(hidden, viewer({ memberOf: origin })), false);
+    assert.equal(canUserSeePost(hidden, viewer({ userId: author })), true);
+    assert.equal(canUserSeePost(hidden, viewer({ memberOf: origin, moderatedFamilies: new Set([origin]) })), true);
+});
+
+test('branch moderators are limited to the post branch', () => {
+    const branchPost = { ...post, visibility: 'branch', audience_branch_id: north };
+    assert.equal(canManagePost(branchPost, viewer({
+        userId: 'branch-admin',
+        branchModerators: new Map([[origin, north]])
+    })), true);
+    assert.equal(canManagePost(branchPost, viewer({
+        userId: 'branch-admin',
+        branchModerators: new Map([[origin, south]])
+    })), false);
 });
 
 test('settings parse multipart selection and allow partial legacy updates', () => {

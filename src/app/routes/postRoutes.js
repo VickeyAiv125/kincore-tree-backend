@@ -14,6 +14,8 @@ import {
     getReels,
     getPostSettings,
     updatePostSettings,
+    updatePost,
+    updatePostModeration,
     upload
 } from '../controllers/postController.js';
 import { authMiddleware } from '../../middleware/authMiddleware.js';
@@ -34,6 +36,8 @@ router.post('/', authMiddleware, upload.array('media', 5), createPost);
 // GET/PUT /api/posts/:id/settings
 router.get('/:id/settings', authMiddleware, getPostSettings);
 router.put('/:id/settings', authMiddleware, updatePostSettings);
+router.patch('/:id', authMiddleware, updatePost);
+router.patch('/:id/moderation', authMiddleware, updatePostModeration);
 
 // ── Delete Post ──
 router.delete('/:id', authMiddleware, deletePost);

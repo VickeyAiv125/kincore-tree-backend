@@ -324,10 +324,20 @@ CREATE TABLE IF NOT EXISTS public.posts (
     visibility_except_ids JSONB DEFAULT '[]'::jsonb,
     visibility_allowed_ids JSONB DEFAULT '[]'::jsonb,
     comment_allowed_ids JSONB DEFAULT '[]'::jsonb,
+    is_pinned BOOLEAN NOT NULL DEFAULT false,
+    pinned_at TIMESTAMPTZ,
+    pinned_by UUID REFERENCES public.users(id) ON DELETE SET NULL,
+    hidden_at TIMESTAMPTZ,
+    hidden_by UUID REFERENCES public.users(id) ON DELETE SET NULL,
+    comments_locked BOOLEAN NOT NULL DEFAULT false,
+    edited_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT TIMEZONE('utc', NOW()),
     deleted_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_posts_family_space ON public.posts(family_space_id);
+CREATE INDEX IF NOT EXISTS posts_active_pinned_idx
+    ON public.posts (family_space_id, pinned_at DESC, created_at DESC)
+    WHERE is_pinned = true AND deleted_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS public.comments (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

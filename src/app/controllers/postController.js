@@ -5,6 +5,7 @@ import { createNotification } from '../../shared/controllers/notificationControl
 import {
     parsePostSettingsBody,
     settingsFromPost,
+    canManagePost,
     canUserSeePost,
     canUserCommentOnPost,
     normalizeVisibility,
@@ -59,7 +60,8 @@ export const getPosts = async (req, res) => {
                 comments (id, content, created_at, users(first_name, last_name, avatar_url)),
                 reactions (id, type, user_id)
             `).or(`family_space_id.eq.${familyId},and(visibility.eq.connected_families,audience_family_ids.cs.{${familyId}})`)
-                .is('deleted_at', null).order('created_at', { ascending: false }).order('id', { ascending: false });
+                .is('deleted_at', null).order('is_pinned', { ascending: false })
+                .order('created_at', { ascending: false }).order('id', { ascending: false });
             if (filter) builder = builder.eq('visibility', filter);
             return builder;
         };
@@ -328,6 +330,103 @@ export const updatePostSettings = async (req, res) => {
     }
 };
 
+async function loadPostForManagement(postId, userId) {
+    if (!isPostUuid(postId)) {
+        throw Object.assign(new Error('A valid post ID is required.'), { status: 400 });
+    }
+    const { data: post, error } = await supabase
+        .from('posts')
+        .select('*')
+        .eq('id', postId)
+        .is('deleted_at', null)
+        .maybeSingle();
+    if (error) throw error;
+    if (!post) throw Object.assign(new Error('Post not found.'), { status: 404 });
+
+    const context = await postAudienceContext(userId, [post]);
+    if (context.spaces.get(post.family_space_id)?.status === 'suspended') {
+        throw Object.assign(new Error('This family space is suspended.'), { status: 403 });
+    }
+    if (!canManagePost(post, context)) {
+        throw Object.assign(new Error('You cannot manage this post.'), { status: 403 });
+    }
+    return post;
+}
+
+/**
+ * PATCH /api/posts/:id — edit post text (owner or family moderator).
+ */
+export const updatePost = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { user } = req;
+        const post = await loadPostForManagement(id, user.id);
+        const content = typeof req.body?.content === 'string' ? req.body.content.trim() : null;
+        if (content === null) return res.status(400).json({ error: 'content is required' });
+        if (content.length > 10000) return res.status(400).json({ error: 'Post text cannot exceed 10,000 characters.' });
+        const hasMedia = (Array.isArray(post.media_urls) && post.media_urls.length > 0)
+            || (Array.isArray(post.private_media_paths) && post.private_media_paths.length > 0);
+        if (!content && !hasMedia) return res.status(400).json({ error: 'A post must contain text or media.' });
+
+        const { data, error } = await supabase.from('posts')
+            .update({ content, edited_at: new Date().toISOString() })
+            .eq('id', id)
+            .is('deleted_at', null)
+            .select('id,content,edited_at')
+            .single();
+        if (error) throw error;
+
+        logActivity(user.id, 'EDIT_POST', 'posts', id, req.ip || null, {
+            family_space_id: post.family_space_id,
+            edited_fields: ['content']
+        });
+        res.json({ message: 'Post updated.', post: data });
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
+    }
+};
+
+/**
+ * PATCH /api/posts/:id/moderation — pin, hide, or lock comments.
+ */
+export const updatePostModeration = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { user } = req;
+        const { action, enabled } = req.body || {};
+        if (!['pin', 'hide', 'lock_comments'].includes(action) || typeof enabled !== 'boolean') {
+            return res.status(400).json({ error: 'Provide a supported moderation action and boolean enabled value.' });
+        }
+
+        const post = await loadPostForManagement(id, user.id);
+        const now = new Date().toISOString();
+        const patch = action === 'pin'
+            ? { is_pinned: enabled, pinned_at: enabled ? now : null, pinned_by: enabled ? user.id : null }
+            : action === 'hide'
+                ? { hidden_at: enabled ? now : null, hidden_by: enabled ? user.id : null }
+                : { comments_locked: enabled };
+
+        const { data, error } = await supabase.from('posts')
+            .update(patch)
+            .eq('id', id)
+            .is('deleted_at', null)
+            .select('id,is_pinned,pinned_at,hidden_at,comments_locked')
+            .single();
+        if (error) throw error;
+
+        const actionName = action === 'lock_comments'
+            ? `${enabled ? '' : 'UN'}LOCK_POST_COMMENTS`
+            : `${enabled ? '' : 'UN'}${action.toUpperCase()}_POST`;
+        logActivity(user.id, actionName, 'posts', id, req.ip || null, {
+            family_space_id: post.family_space_id,
+            enabled
+        });
+        res.json({ message: 'Post moderation updated.', post: data });
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
+    }
+};
+
 /**
  * DELETE Post (soft delete)
  */
@@ -335,10 +434,14 @@ export const deletePost = async (req, res) => {
     try {
         const { id } = req.params;
         const { user } = req;
-        const { data: post } = await supabase.from('posts').select('user_id').eq('id', id).maybeSingle();
-        if (!post) return res.status(404).json({ error: 'Post not found' });
-        if (post.user_id !== user.id) return res.status(403).json({ error: 'Not your post' });
-        await supabase.from('posts').update({ deleted_at: new Date().toISOString() }).eq('id', id);
+        const post = await loadPostForManagement(id, user.id);
+        const { error } = await supabase.from('posts').update({ deleted_at: new Date().toISOString() })
+            .eq('id', id).is('deleted_at', null);
+        if (error) throw error;
+        logActivity(user.id, 'DELETE_POST', 'posts', id, req.ip || null, {
+            family_space_id: post.family_space_id,
+            soft_delete: true
+        });
         res.json({ message: 'Post deleted' });
     } catch (err) {
         res.status(err.status || 500).json({ error: err.message });
@@ -408,6 +511,9 @@ export const addComment = async (req, res) => {
         }
 
         const { post, context } = await checkPostAccess(user.id, post_id);
+        if (post.comments_locked === true) {
+            return res.status(423).json({ error: 'Comments are locked for this post.' });
+        }
         if (!canUserCommentOnPost(post, context)) {
             return res.status(403).json({ error: 'You cannot comment on this post' });
         }
@@ -533,6 +639,9 @@ export const reportPost = async (req, res) => {
         const { post_id, reason } = req.body;
         const { user } = req;
         const { post } = await checkPostAccess(user.id, post_id);
+        if (post.user_id === user.id) {
+            return res.status(400).json({ error: 'You cannot report your own post.' });
+        }
         const { data, error } = await supabase
             .from('abuse_reports')
             .insert({ 

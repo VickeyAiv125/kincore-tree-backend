@@ -1,6 +1,7 @@
 import { supabase } from '../config/supabaseClient.js';
 import { storageClient } from '../config/storageClient.js';
-import { canUserSeePost, isPostUuid, publicPostAllowed } from '../utils/postSettings.js';
+import { canManagePost, canUserSeePost, isPostUuid, publicPostAllowed } from '../utils/postSettings.js';
+import { canManageFamilyRoles, normalizeFamilyRole } from '../utils/familyRolePolicy.js';
 
 const MEDIA_BUCKET = 'post-media';
 
@@ -16,6 +17,11 @@ async function result(query) {
 
 function isActive(row) {
     return row && (!row.status || row.status === 'active');
+}
+
+function isPostModerator(role) {
+    const normalized = normalizeFamilyRole(role);
+    return canManageFamilyRoles(normalized);
 }
 
 async function connectionsFor(ids) {
@@ -39,24 +45,42 @@ export async function postAudienceContext(userId, posts) {
     const connectedOrigins = [...new Set(posts.filter(post => post.visibility === 'connected_families')
         .map(post => post.family_space_id).filter(Boolean))];
     const ids = [...new Set([...originIds, ...posts.flatMap(post => post.audience_family_ids || [])])];
-    const [memberRows, spaceRows, connections] = await Promise.all([
-        ids.length ? result(supabase.from('family_memberships').select('family_space_id,branch_id,status')
+    const [memberRows, spaceRows, connections, staffRows] = await Promise.all([
+        ids.length ? result(supabase.from('family_memberships').select('family_space_id,branch_id,status,role')
             .eq('user_id', userId).in('family_space_id', ids)) : [],
         ids.length ? result(supabase.from('family_spaces').select('id,visibility,settings,status').in('id', ids)) : [],
-        connectionsFor(connectedOrigins)
+        connectionsFor(connectedOrigins),
+        ids.length ? result(supabase.from('family_space_staff').select('family_space_id,role,is_active')
+            .eq('user_id', userId).in('family_space_id', ids)) : []
     ]);
+    const activeMembers = memberRows.filter(isActive);
+    const moderatedFamilies = new Set();
+    const branchModerators = new Map();
+    for (const membership of activeMembers) {
+        const role = normalizeFamilyRole(membership.role);
+        if (isPostModerator(role)) moderatedFamilies.add(membership.family_space_id);
+        else if (role === 'branch-admin' && membership.branch_id) {
+            branchModerators.set(membership.family_space_id, membership.branch_id);
+        }
+    }
+    for (const staff of staffRows.filter(row => row && row.is_active !== false)) {
+        const role = normalizeFamilyRole(staff.role);
+        if (isPostModerator(role)) moderatedFamilies.add(staff.family_space_id);
+    }
     return {
         userId,
-        memberships: new Map(memberRows.filter(isActive).map(row => [row.family_space_id, row])),
+        memberships: new Map(activeMembers.map(row => [row.family_space_id, row])),
         spaces: new Map(spaceRows.map(row => [row.id, row])),
-        connections
+        connections,
+        moderatedFamilies,
+        branchModerators
     };
 }
 
 export async function checkPostAccess(userId, postId) {
     if (!isPostUuid(postId)) fail(400, 'A valid post ID is required.');
     const post = await result(supabase.from('posts').select(
-        'id,user_id,family_space_id,visibility,audience_branch_id,audience_family_ids,visibility_except_ids,visibility_allowed_ids,comment_permission,comment_allowed_ids,deleted_at'
+        'id,user_id,family_space_id,visibility,audience_branch_id,audience_family_ids,visibility_except_ids,visibility_allowed_ids,comment_permission,comment_allowed_ids,deleted_at,hidden_at,comments_locked'
     ).eq('id', postId).maybeSingle());
     if (!post || post.deleted_at) fail(404, 'Post not found.');
     const context = await postAudienceContext(userId, [post]);
@@ -147,7 +171,16 @@ export async function visiblePostPage(query, userId, page, limit) {
         if (!rows.length) break;
         const context = await postAudienceContext(userId, rows);
         for (const post of rows) {
-            if (canUserSeePost(post, context) && seen++ >= skip) visible.push(post);
+            if (canUserSeePost(post, context)) {
+                const isAuthor = post.user_id === userId;
+                if (seen++ >= skip) {
+                    visible.push({
+                        ...post,
+                        viewer_is_author: isAuthor,
+                        viewer_can_moderate: !isAuthor && canManagePost(post, context)
+                    });
+                }
+            }
             if (visible.length === limit) break;
         }
         if (rows.length < batchSize) break;
