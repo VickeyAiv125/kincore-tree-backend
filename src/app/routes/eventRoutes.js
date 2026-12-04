@@ -1,6 +1,7 @@
 import express from 'express';
 import {
     getEvents,
+    getEventInvitees,
     createEvent,
     rsvpEvent,
     updateEvent,
@@ -20,7 +21,7 @@ const attachEventFamilyScope = async (req, res, next) => {
         const { id } = req.params;
         const { data: event, error } = await supabase
             .from('events')
-            .select('id, family_space_id, creator_id, title')
+            .select('id, family_space_id, creator_id, title, description')
             .eq('id', id)
             .maybeSingle();
         if (error) throw error;
@@ -49,6 +50,7 @@ const attachCoverFile = (req, _res, next) => {
 };
 
 router.get('/', authMiddleware, getEvents);
+router.get('/invitees', authMiddleware, getEventInvitees);
 router.post('/', authMiddleware, upload.fields([{ name: 'cover_photo', maxCount: 1 }, { name: 'cover_image', maxCount: 1 }]), (req, res, next) => {
     req.file = req.files?.cover_photo?.[0] || req.files?.cover_image?.[0] || req.file;
     next();

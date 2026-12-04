@@ -1,4 +1,5 @@
 import { EventService } from '../../services/eventService.js';
+import { loadEventInvitees, resolveEventInvitees } from '../../services/eventInvitees.js';
 import { logActivity } from '../../utils/logger.js';
 import { createNotification } from '../../shared/controllers/notificationController.js';
 import { supabase } from '../../config/supabaseClient.js';
@@ -27,35 +28,40 @@ export const getEvents = async (req, res) => {
     }
 };
 
-/**
- * Create a new event for the Mobile App.
- */
+export const getEventInvitees = async (req, res) => {
+    try {
+        const { family_space_id: familyId, event_id: eventId } = req.query;
+        if (eventId && typeof eventId !== 'string') {
+            return res.status(400).json({ error: 'Invalid event_id' });
+        }
+        const { members } = await loadEventInvitees(familyId, req.user.id, { eventId });
+        res.json(members);
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
+    }
+};
+
 export const createEvent = async (req, res) => {
     try {
         const { user } = req;
 
+        const inviteIds = await resolveEventInvitees(
+            req.body.invited_user_ids, req.body.family_space_id, user.id
+        );
         const event = await EventService.createEvent({
             ...req.body,
+            invited_user_ids: inviteIds,
             creator_id: user.id
         }, req.file);
 
-        const invitedRaw = req.body.invited_user_ids;
-        if (invitedRaw) {
-            let ids = invitedRaw;
-            if (typeof invitedRaw === 'string') {
-                try { ids = JSON.parse(invitedRaw); } catch { ids = invitedRaw.split(',').map((s) => s.trim()).filter(Boolean); }
-            }
-            if (Array.isArray(ids)) {
-                for (const invitedId of ids) {
-                    await createNotification({
-                        user_id: invitedId,
-                        type: 'EVENT_INVITE',
-                        title: 'New Event Invitation',
-                        message: `You have been invited to: ${event.title}`,
-                        metadata: { event_id: event.id, space_id: event.family_space_id }
-                    });
-                }
-            }
+        for (const invitedId of inviteIds || []) {
+            await createNotification({
+                user_id: invitedId,
+                type: 'EVENT_INVITE',
+                title: 'New Event Invitation',
+                message: `You have been invited to: ${event.title}`,
+                metadata: { event_id: event.id, space_id: event.family_space_id }
+            });
         }
 
         await logActivity({
@@ -68,14 +74,22 @@ export const createEvent = async (req, res) => {
 
         res.status(201).json(event);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };
 
 export const updateEvent = async (req, res) => {
     try {
         const { id } = req.params;
-        const data = await EventService.updateEvent(id, req.body, req.file);
+        const { family_space_id: familyId, creator_id: organizerId } = req.eventRecord;
+        const inviteIds = await resolveEventInvitees(
+            req.body.invited_user_ids, familyId, req.user.id, organizerId
+        );
+        const data = await EventService.updateEvent(id, {
+            ...req.body,
+            family_space_id: familyId,
+            invited_user_ids: inviteIds
+        }, req.file, { previousDescription: req.eventRecord.description });
         const event = await EventService.getEventById(id, req.user?.id);
         await logActivity({
             actor_id: req.user.id,
@@ -86,7 +100,7 @@ export const updateEvent = async (req, res) => {
         });
         res.json(event || data);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
     }
 };
 
@@ -114,7 +128,7 @@ export const rsvpEvent = async (req, res) => {
         const data = await EventService.rsvpEvent(event_id, req.user.id, status);
         res.json(data);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.statusCode || 500).json({ error: err.message });
     }
 };
 

@@ -295,7 +295,13 @@ export const EventService = {
         }
 
         const d = new Date(event.start_date);
+        const eventEnd = event.end_date || event.start_date;
+        const parsedEventEnd = eventEnd ? new Date(eventEnd) : null;
+        const isPast = parsedEventEnd && !Number.isNaN(parsedEventEnd.getTime())
+            ? parsedEventEnd.getTime() < Date.now()
+            : false;
         const inviteMethods = parseMaybeJson(event.invite_methods);
+        const userRsvp = userId ? rsvps.find(r => r.user_id === userId)?.status : null;
 
         return {
             ...event,
@@ -303,9 +309,10 @@ export const EventService = {
             description,
             holiday_tag: event.holiday_tag || inviteMethods?.holiday_tag || null,
             rsvps,
+            is_past: isPast,
             date: d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }),
             time: event.event_time || d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
-            status: userId ? (rsvps.find(r => r.user_id === userId)?.status || 'Join Now') : 'Upcoming',
+            status: userId ? (userRsvp || (isPast ? 'Past' : 'Join Now')) : 'Upcoming',
             members: rsvps
                 .filter(r => r.status === 'going' || r.status === 'accepted')
                 .map(r => ({
@@ -586,6 +593,27 @@ export const EventService = {
     },
 
     async rsvpEvent(eventId, userId, status) {
+        const { data: event, error: eventError } = await supabase
+            .from('events')
+            .select('start_date, end_date')
+            .eq('id', eventId)
+            .maybeSingle();
+
+        if (eventError) throw eventError;
+        if (!event) {
+            const error = new Error('Event not found');
+            error.statusCode = 404;
+            throw error;
+        }
+
+        const eventEnd = event.end_date || event.start_date;
+        const eventEndTime = eventEnd ? new Date(eventEnd).getTime() : Number.NaN;
+        if (Number.isFinite(eventEndTime) && eventEndTime < Date.now()) {
+            const error = new Error('This event has already ended');
+            error.statusCode = 409;
+            throw error;
+        }
+
         const { data, error } = await supabase
             .from('event_rsvps')
             .upsert([{
@@ -610,8 +638,9 @@ export const EventService = {
         return data;
     },
 
-    async updateEvent(id, eventData, coverFile = null) {
+    async updateEvent(id, eventData, coverFile = null, { previousDescription } = {}) {
         let { invited_user_ids, ...updateData } = eventData;
+        const updatesInvites = invited_user_ids !== undefined;
         let coverImageUrl = updateData.cover_photo_url || updateData.cover_image;
 
         if (coverFile) {
@@ -620,7 +649,7 @@ export const EventService = {
         }
 
         // 1. Separate Account IDs from Person IDs
-        const ids = Array.isArray(invited_user_ids) ? invited_user_ids : JSON.parse(invited_user_ids || '[]');
+        const ids = parseIdList(invited_user_ids);
 
         let accountIds = [];
         let personIds = [];
@@ -631,11 +660,14 @@ export const EventService = {
         }
 
         // 2. Metadata Hack: Store person IDs in description to ensure they "stick"
-        let cleanDescription = (updateData.description || '').replace(/<!--INVITED_PERSONS:.*-->/g, '').trim();
-        if (personIds.length > 0) {
-            cleanDescription += ` <!--INVITED_PERSONS:${personIds.join(',')}-->`;
+        if (updateData.description !== undefined || personIds.length > 0) {
+            const description = updateData.description ?? previousDescription ?? '';
+            const existingPersonIds = previousDescription?.match(/<!--INVITED_PERSONS:([^>]*)-->/)?.[1];
+            const metadata = personIds.length > 0 ? personIds.join(',') : existingPersonIds;
+            let cleanDescription = description.replace(/<!--INVITED_PERSONS:[^>]*-->/g, '').trim();
+            if (metadata) cleanDescription += ` <!--INVITED_PERSONS:${metadata}-->`;
+            updateData.description = cleanDescription;
         }
-        updateData.description = cleanDescription;
 
         // Keep audience in sync when participation_scope is the only boundary field sent
         if (updateData.participation_scope != null && updateData.audience === undefined) {
@@ -675,7 +707,7 @@ export const EventService = {
         Object.assign(data, extras);
 
         // 3. Handle Account Invitations Sync (Standard DB Table)
-        if (accountIds.length >= 0) {
+        if (updatesInvites) {
             const { data: currentRSVPs } = await supabase.from('event_rsvps').select('user_id').eq('event_id', id);
             const currentIds = (currentRSVPs || []).map(r => r.user_id);
 
