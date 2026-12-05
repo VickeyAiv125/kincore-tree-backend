@@ -8,6 +8,36 @@ const languageMatches = (expected, actual) => {
 export const sellerGroupLabel = (familyName, branchName) =>
     String(branchName || familyName || 'Member').trim();
 
+export const canonicalListingCategory = (value) => {
+    const category = normalize(value);
+    return category === 'apparel' ? 'fashion' : category;
+};
+
+/** Return field keys that are missing or invalid without exposing API prose to clients. */
+export const validateListingInput = (input = {}, { partial = false } = {}) => {
+    const errors = {};
+    const required = ['title', 'price', 'category', 'condition'];
+
+    for (const field of required) {
+        if (partial && input[field] === undefined) continue;
+        const value = input[field];
+        if (field === 'price') {
+            const price = typeof value === 'number' ? value : Number(String(value ?? '').trim());
+            if (value === undefined || value === null || String(value).trim() === '') {
+                errors.price = 'required';
+            } else if (!Number.isFinite(price)) {
+                errors.price = 'invalid';
+            } else if (price <= 0) {
+                errors.price = 'positive';
+            }
+        } else if (typeof value !== 'string' || !value.trim()) {
+            errors[field] = 'required';
+        }
+    }
+
+    return errors;
+};
+
 const audienceFields = new Map([
     ['family_space_id', 'familySpaceId'],
     ['familySpaceId', 'familySpaceId'],

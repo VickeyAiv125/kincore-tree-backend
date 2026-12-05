@@ -1,6 +1,7 @@
 import { supabase } from '../../config/supabaseClient.js';
 import { uploadFile, BUCKETS } from '../../config/storageClient.js';
 import { pickListingFields } from '../../app/controllers/marketplaceController.js';
+import { canonicalListingCategory } from '../../app/utils/marketplaceRules.js';
 
 export const getPendingListings = async (req, res) => {
     try {
@@ -121,7 +122,7 @@ export const createListing = async (req, res) => {
                 family_space_id: id,
                 title,
                 price: parseFloat(price),
-                category,
+                category: canonicalListingCategory(category),
                 condition,
                 location,
                 description,

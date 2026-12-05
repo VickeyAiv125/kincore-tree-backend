@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { campaignMatchesAudience, sellerGroupLabel } from './marketplaceRules.js';
+import {
+    campaignMatchesAudience,
+    canonicalListingCategory,
+    sellerGroupLabel,
+    validateListingInput,
+} from './marketplaceRules.js';
 
 test('seller labels prefer branch, then family, then member', () => {
     assert.equal(sellerGroupLabel('Tan Family', 'Muar Branch'), 'Muar Branch');
@@ -33,4 +38,26 @@ test('campaign targeting requires the viewer to match every configured field', (
 test('unknown campaign targeting fails closed', () => {
     assert.equal(campaignMatchesAudience({ country_code: 'MY' }, { countryCode: 'MY' }), false);
     assert.equal(campaignMatchesAudience({ type: 'family' }, { familySpaceId: 'family-1' }), false);
+});
+
+test('apparel and fashion share one category key', () => {
+    assert.equal(canonicalListingCategory('Apparel'), 'fashion');
+    assert.equal(canonicalListingCategory(' FASHION '), 'fashion');
+    assert.equal(canonicalListingCategory('Electronics'), 'electronics');
+});
+
+test('listing validation reports required and invalid fields by key', () => {
+    assert.deepEqual(validateListingInput({}), {
+        title: 'required',
+        price: 'required',
+        category: 'required',
+        condition: 'required',
+    });
+    assert.deepEqual(validateListingInput({
+        title: 'Example', price: 'zero', category: 'electronics', condition: 'New',
+    }), { price: 'invalid' });
+    assert.deepEqual(validateListingInput({
+        title: 'Example', price: '0', category: 'electronics', condition: 'New',
+    }), { price: 'positive' });
+    assert.deepEqual(validateListingInput({ price: '1.25' }, { partial: true }), {});
 });

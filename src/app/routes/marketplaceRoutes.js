@@ -38,7 +38,7 @@ router.get('/:id', optionalAuthMiddleware, getListing);
 
 // Seller actions
 router.post('/', authMiddleware, upload.array('images', 10), createListing);
-router.patch('/:id', authMiddleware, updateListing);
+router.patch('/:id', authMiddleware, upload.array('images', 10), updateListing);
 router.patch('/:id/mark-sold', authMiddleware, markSold);
 router.delete('/:id', authMiddleware, deleteListing);
 

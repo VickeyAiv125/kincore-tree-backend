@@ -1,6 +1,10 @@
 import { supabase } from '../../config/supabaseClient.js';
 import { uploadFile, BUCKETS } from '../../config/storageClient.js';
-import { sellerGroupLabel } from '../utils/marketplaceRules.js';
+import {
+    canonicalListingCategory,
+    sellerGroupLabel,
+    validateListingInput,
+} from '../utils/marketplaceRules.js';
 
 const LISTING_COLUMNS = [
     'title', 'description', 'price', 'category', 'condition', 'location',
@@ -19,6 +23,10 @@ export const pickListingFields = (body = {}) => {
         }
         if (key === 'is_negotiable') {
             row[key] = body[key] === true || body[key] === 'true' || body[key] === '1';
+            continue;
+        }
+        if (key === 'category' && body[key] !== '') {
+            row[key] = canonicalListingCategory(body[key]);
             continue;
         }
         row[key] = body[key] === '' ? null : body[key];
@@ -124,7 +132,10 @@ export const getListings = async (req, res) => {
         }
 
         if (category && category !== 'All') {
-            query = query.eq('category', category);
+            const normalizedCategory = canonicalListingCategory(category);
+            query = normalizedCategory === 'fashion'
+                ? query.in('category', ['fashion', 'apparel', 'Fashion', 'Apparel'])
+                : query.eq('category', normalizedCategory);
         }
 
         if (condition) {
@@ -224,8 +235,13 @@ export const createListing = async (req, res) => {
         const { title, price, category, condition, location, description, is_negotiable, family_space_id } = req.body;
         const { user } = req;
 
-        if (!title || !price || !category || !condition) {
-            return res.status(400).json({ error: 'title, price, category, and condition are required' });
+        const fieldErrors = validateListingInput(req.body);
+        if (Object.keys(fieldErrors).length) {
+            return res.status(400).json({
+                error: 'Listing details need attention.',
+                code: 'VALIDATION_FAILED',
+                field_errors: fieldErrors,
+            });
         }
 
         const needsFamilyApproval = Boolean(family_space_id);
@@ -262,7 +278,7 @@ export const createListing = async (req, res) => {
                 family_space_id: family_space_id || null,
                 title,
                 price: parseFloat(price),
-                category,
+                category: canonicalListingCategory(category),
                 condition,
                 location,
                 description,
@@ -305,6 +321,14 @@ export const updateListing = async (req, res) => {
     try {
         const { id } = req.params;
         const { user } = req;
+        const fieldErrors = validateListingInput(req.body, { partial: true });
+        if (Object.keys(fieldErrors).length) {
+            return res.status(400).json({
+                error: 'Listing details need attention.',
+                code: 'VALIDATION_FAILED',
+                field_errors: fieldErrors,
+            });
+        }
         const updates = pickListingFields(req.body);
         delete updates.status;
         delete updates.moderation_status;
@@ -324,16 +348,29 @@ export const updateListing = async (req, res) => {
             return res.status(403).json({ error: 'Only the seller can update this listing.' });
         }
 
+        const updateData = {
+            ...updates,
+            status: 'pending',
+            moderation_status: 'pending',
+            family_moderation_status: existing.family_space_id ? 'pending' : 'approved',
+            moderation_note: null,
+            updated_at: new Date().toISOString(),
+        };
+
+        if (req.files && req.files.length > 0) {
+            const imageUrls = [];
+            for (const file of req.files) {
+                const ext = file.originalname.split('.').pop().toLowerCase();
+                const path = `marketplace/${user.id}-${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`;
+                const url = await uploadFile(BUCKETS.MEDIA, path, file.buffer, file.mimetype);
+                imageUrls.push(url);
+            }
+            updateData.image_urls = imageUrls;
+        }
+
         const { data, error } = await supabase
             .from('marketplace_listings')
-            .update({
-                ...updates,
-                status: 'pending',
-                moderation_status: 'pending',
-                family_moderation_status: existing.family_space_id ? 'pending' : 'approved',
-                moderation_note: null,
-                updated_at: new Date().toISOString(),
-            })
+            .update(updateData)
             .eq('id', id)
             .select()
             .single();
