@@ -56,7 +56,7 @@ export const getPosts = async (req, res) => {
 
         const query = () => {
             let builder = supabase.from('posts').select(`
-                *, users (id, first_name, last_name, avatar_url),
+                *, users:users!user_id (id, first_name, last_name, avatar_url),
                 comments (id, content, created_at, users(first_name, last_name, avatar_url)),
                 reactions (id, type, user_id)
             `).or(`family_space_id.eq.${familyId},and(visibility.eq.connected_families,audience_family_ids.cs.{${familyId}})`)
@@ -86,7 +86,7 @@ export const getReels = async (req, res) => {
         }
         const query = () => {
             let builder = supabase.from('posts').select(`
-                *, users (id, first_name, last_name, avatar_url),
+                *, users:users!user_id (id, first_name, last_name, avatar_url),
                 comments (id), reactions (id, type, user_id)
             `).eq('post_type', 'reel').is('deleted_at', null)
                 .order('created_at', { ascending: false }).order('id', { ascending: false });
@@ -616,7 +616,7 @@ export const getBookmarks = async (req, res) => {
         const { user } = req;
         const { data, error } = await supabase
             .from('bookmarks')
-            .select('*, posts(*, users(first_name, last_name, avatar_url))')
+            .select('*, posts(*, users:users!user_id(first_name, last_name, avatar_url))')
             .eq('user_id', user.id)
             .order('created_at', { ascending: false });
         if (error) throw error;
