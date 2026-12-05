@@ -1,87 +1,33 @@
 import { createClient } from '@supabase/supabase-js';
-import crypto from 'crypto';
 import os from 'os';
-import cronParser from 'cron-parser';
-import { ensureWorkerRegistered, getCurrentWorkerId } from '../../services/workerHeartbeatService.js';
+import { JobScheduler } from './jobScheduler.js';
+import { ensureWorkerRegistered } from '../../services/workerHeartbeatService.js';
 
 const sb = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY);
 
-class JobsEngine {
-    constructor() {
-        this.workerId = null;
-        this.heartbeatInterval = null;
-        this.pollingInterval = null;
-        this.isPolling = false;
-        
-        // Dynamic Scaling Configs
-        this.maxConcurrentJobs = 1;
-        this.pollIntervalSeconds = 60;
-        this.currentPollInterval = 60;
-        this.loadAlertThreshold = 75;
-        this.activeJobsCount = 0;
-        
-        // Share the single host worker with workerHeartbeatService (no second registration)
-        this.registerWorker();
-    }
-
-    async registerWorker() {
-        try {
-            this.workerId = await ensureWorkerRegistered();
-        } catch (err) {
-            console.error('[jobsEngine] Failed to attach to host worker:', err.message);
-            this.workerId = getCurrentWorkerId() || crypto.randomUUID();
-        }
-
-        await this.loadConfigs();
-        
-        // Start polling for scheduled jobs (heartbeat owned by workerHeartbeatService)
-        this.pollingInterval = setInterval(() => this.pollScheduledJobs(), this.pollIntervalSeconds * 1000);
-    }
-
-    async loadConfigs() {
-        try {
-            const { data } = await sb.from('system_configs').select('*').in('key', ['max_concurrent_jobs', 'poll_interval_seconds', 'load_alert_threshold']);
-            if (data && data.length > 0) {
-                const configs = data.reduce((acc, curr) => ({ ...acc, [curr.key]: curr.value }), {});
-                
-                const newConcurrent = parseInt(configs.max_concurrent_jobs || '1', 10);
-                const newPoll = parseInt(configs.poll_interval_seconds || '60', 10);
-                
-                this.maxConcurrentJobs = isNaN(newConcurrent) ? 1 : newConcurrent;
-                this.pollIntervalSeconds = isNaN(newPoll) ? 60 : newPoll;
-                this.loadAlertThreshold = parseInt(configs.load_alert_threshold || '75', 10);
-                
-                // Update polling interval dynamically if changed
-                if (this.currentPollInterval !== this.pollIntervalSeconds) {
-                    console.log(`[jobsEngine] Dynamic Scaling: Polling interval updated to ${this.pollIntervalSeconds}s`);
-                    if (this.pollingInterval) clearInterval(this.pollingInterval);
-                    this.pollingInterval = setInterval(() => this.pollScheduledJobs(), this.pollIntervalSeconds * 1000);
-                    this.currentPollInterval = this.pollIntervalSeconds;
-                }
-            }
-        } catch (e) {
-            console.error('[jobsEngine] Error loading configs', e);
-        }
+export class JobsEngine extends JobScheduler {
+    constructor(options = {}) {
+        super({ client: sb, registerWorker: ensureWorkerRegistered, ...options });
     }
 
     async heartbeat() {
         // Ownership moved to workerHeartbeatService — keep offline cleanup only
         const twoMinsAgo = new Date(Date.now() - 120000).toISOString();
-        await sb.from('system_workers')
+        await this.client.from('system_workers')
             .update({ status: 'offline' })
             .lt('last_heartbeat', twoMinsAgo);
             
         const oneHourAgo = new Date(Date.now() - 3600000).toISOString();
-        await sb.from('system_workers')
+        await this.client.from('system_workers')
             .delete()
             .lt('last_heartbeat', oneHourAgo);
     }
 
     async getEngineMetrics() {
-        const { data: workers } = await sb.from('system_workers').select('*');
+        const { data: workers } = await this.client.from('system_workers').select('*');
         const activeWorkers = workers?.filter(w => w.status === 'active') || [];
         
-        const { data: jobs } = await sb.from('background_jobs').select('status, last_run_duration, retry_count');
+        const { data: jobs } = await this.client.from('background_jobs').select('status, last_run_duration, retry_count');
         
         const running = jobs?.filter(j => j.status === 'running').length || 0;
         const failed = jobs?.filter(j => j.retry_count > 0 || j.status === 'failed').length || 0;
@@ -113,14 +59,14 @@ class JobsEngine {
     }
 
     async getJobs() {
-        const { data } = await sb.from('background_jobs').select('*').order('id', { ascending: true });
+        const { data } = await this.client.from('background_jobs').select('*').order('id', { ascending: true });
         return data || [];
     }
 
     async triggerJob(jobId, executeCallback) {
         console.log(`[jobsEngine] Starting triggerJob for ${jobId}`);
         // Enqueue and mark running
-        const { error: runErr } = await sb.from('background_jobs').update({
+        const { error: runErr } = await this.client.from('background_jobs').update({
             status: 'running',
             last_run: new Date().toISOString()
         }).eq('id', jobId);
@@ -136,23 +82,23 @@ class JobsEngine {
             
             const durationMs = Date.now() - startTime;
             // Mark success
-            await sb.from('background_jobs').update({
+            await this.client.from('background_jobs').update({
                 status: 'success',
                 last_run_duration: `${durationMs}ms`,
                 failure_reason: null
             }).eq('id', jobId);
             
             // Increment success count using RPC (or just simple update for MVP)
-            const { data } = await sb.from('background_jobs').select('success_count').eq('id', jobId).single();
-            await sb.from('background_jobs').update({ success_count: (data?.success_count || 0) + 1 }).eq('id', jobId);
+            const { data } = await this.client.from('background_jobs').select('success_count').eq('id', jobId).single();
+            await this.client.from('background_jobs').update({ success_count: (data?.success_count || 0) + 1 }).eq('id', jobId);
             
             return { success: true, duration: durationMs };
         } catch (error) {
             const durationMs = Date.now() - startTime;
             
             // Mark failure
-            const { data } = await sb.from('background_jobs').select('retry_count').eq('id', jobId).single();
-            await sb.from('background_jobs').update({
+            const { data } = await this.client.from('background_jobs').select('retry_count').eq('id', jobId).single();
+            await this.client.from('background_jobs').update({
                 status: 'failed',
                 last_run_duration: `${durationMs}ms`,
                 failure_reason: error.message,
@@ -164,86 +110,29 @@ class JobsEngine {
     }
     
     async pauseJob(jobId) {
-        await sb.from('background_jobs').update({ status: 'paused', is_enabled: false }).eq('id', jobId);
+        await this.client.from('background_jobs').update({ status: 'paused', is_enabled: false }).eq('id', jobId);
     }
     
     async resumeJob(jobId) {
-        await sb.from('background_jobs').update({ status: 'idle', is_enabled: true }).eq('id', jobId);
+        await this.client.from('background_jobs').update({ status: 'idle', is_enabled: true }).eq('id', jobId);
     }
     
     async cancelJob(jobId) {
-        await sb.from('background_jobs').update({ status: 'cancelled' }).eq('id', jobId).eq('status', 'running');
+        await this.client.from('background_jobs').update({ status: 'cancelled' }).eq('id', jobId).eq('status', 'running');
     }
     
     async updateSchedule(jobId, updates) {
-        await sb.from('background_jobs').update(updates).eq('id', jobId);
-    }
-
-    async pollScheduledJobs() {
-        if (this.isPolling) return; // Prevent overlapping loops
-        
-        try {
-            this.isPolling = true;
-            if (!this.workerId) {
-                this.workerId = await ensureWorkerRegistered();
-            }
-            await this.loadConfigs();
-
-            // 1. Check for any cron-scheduled jobs that are due, and queue them
-            const now = new Date().toISOString();
-            const { data: dueJobs } = await sb.from('background_jobs')
-                .select('id, schedule_cron, schedule')
-                .lte('next_run', now)
-                .neq('status', 'running')
-                .eq('is_enabled', true);
-
-            if (dueJobs && dueJobs.length > 0) {
-                for (const dj of dueJobs) {
-                    const cronExpr = dj.schedule || dj.schedule_cron;
-                    if (cronExpr) {
-                        try {
-                            const interval = cronParser.CronExpressionParser.parse(cronExpr);
-                            const next_run = interval.next().toDate().toISOString();
-                            await sb.from('background_jobs')
-                                .update({ status: 'queued', next_run })
-                                .eq('id', dj.id);
-                            console.log(`[jobsEngine] Clock queued scheduled job: ${dj.id}, next run: ${next_run}`);
-                        } catch (e) {
-                            console.error(`Invalid cron for ${dj.id}:`, e);
-                        }
-                    }
-                }
-            }
-
-            // 2. Continuously claim jobs until we hit our dynamic Max Concurrent limit
-            while (this.activeJobsCount < this.maxConcurrentJobs) {
-                const { data: job, error } = await sb.rpc('claim_next_job', { p_worker_id: this.workerId });
-                
-                if (error || !job) {
-                    break; // No more jobs available in queue
-                }
-
-                console.log(`[jobsEngine] Processing job concurrently (${this.activeJobsCount + 1}/${this.maxConcurrentJobs}): ${job.id}`);
-                this.activeJobsCount++;
-                
-                // Execute job asynchronously to allow more claims
-                this.executeScheduledJob(job).catch(e => console.error(e));
-            }
-
-        } catch (err) {
-            console.error('[jobsEngine] Fatal polling error:', err);
-        } finally {
-            this.isPolling = false;
-        }
+        const { error } = await this.client.from('background_jobs').update(updates).eq('id', jobId);
+        if (error) throw new Error(error.message);
     }
 
     async executeScheduledJob(job) {
         const startTime = Date.now();
         try {
-            switch (job.id) {
+            switch (String(job.id).toUpperCase()) {
                 case 'JOB-STORAGE': {
                     // Query SUM(size) from media grouped by family_space_id
-                    const { data: mediaSizes, error: mediaError } = await sb.from('media').select('family_space_id, size');
+                    const { data: mediaSizes, error: mediaError } = await this.client.from('media').select('family_space_id, size');
                     if (mediaError && mediaError.code !== 'PGRST116') {
                         // Ignore if table doesn't exist yet in mock env, otherwise throw
                         console.error('[jobsEngine] Media table error:', mediaError);
@@ -255,7 +144,7 @@ class JobsEngine {
                         });
                         // Update family_spaces
                         for (const [fsId, totalSize] of Object.entries(spaceSizes)) {
-                            await sb.from('family_spaces').update({ 
+                            await this.client.from('family_spaces').update({
                                 storage_used_bytes: totalSize
                             }).eq('id', fsId);
                         }
@@ -265,12 +154,12 @@ class JobsEngine {
                 
                 case 'JOB-NOTIFICATION': {
                     // Dispatch simulated SendGrid email, update status to sent
-                    const { data: notifications, error: notifError } = await sb.from('notifications').select('id').eq('status', 'pending');
+                    const { data: notifications, error: notifError } = await this.client.from('notifications').select('id').eq('status', 'pending');
                     if (notifError && notifError.code !== 'PGRST116') {
                         console.error('[jobsEngine] Notifications error:', notifError);
                     } else if (notifications && notifications.length > 0) {
                         const ids = notifications.map(n => n.id);
-                        await sb.from('notifications').update({ status: 'sent', updated_at: new Date().toISOString() }).in('id', ids);
+                        await this.client.from('notifications').update({ status: 'sent', updated_at: new Date().toISOString() }).in('id', ids);
                     }
                     break;
                 }
@@ -278,29 +167,30 @@ class JobsEngine {
                 case 'JOB-AUDIT': {
                     // Fetch logs > 30 days, upload JSON to Storage, then DELETE from DB
                     const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
-                    const { data: oldLogs, error: logError } = await sb.from('audit_logs').select('*').lt('created_at', thirtyDaysAgo);
+                    const { data: oldLogs, error: logError } = await this.client.from('audit_logs').select('*').lt('created_at', thirtyDaysAgo);
                     if (logError) throw new Error(logError.message);
                     
                     if (oldLogs && oldLogs.length > 0) {
                         const blob = Buffer.from(JSON.stringify(oldLogs));
                         const filename = `audit_archive_${Date.now()}.json`;
                         // Attempt upload (might fail if bucket doesn't exist yet, we catch it)
-                        const { error: uploadError } = await sb.storage.from('kincore-archives').upload(filename, blob, { contentType: 'application/json' });
-                        if (uploadError) console.warn('[jobsEngine] Archive bucket upload failed:', uploadError.message);
+                        const { error: uploadError } = await this.client.storage.from('kincore-archives').upload(filename, blob, { contentType: 'application/json' });
+                        if (uploadError) throw new Error('Archive upload failed; original logs retained: ' + uploadError.message);
                         
                         // Delete from DB
                         const ids = oldLogs.map(l => l.id);
-                        await sb.from('audit_logs').delete().in('id', ids);
+                        const { error: deleteError } = await this.client.from('audit_logs').delete().in('id', ids);
+                        if (deleteError) throw new Error(deleteError.message);
                     }
                     break;
                 }
 
                 case 'JOB-BACKUP': {
                     // Query tables, generate JSON blob, upload to Supabase Storage
-                    const { data: configs } = await sb.from('system_configs').select('*');
+                    const { data: configs } = await this.client.from('system_configs').select('*');
                     const backupBlob = Buffer.from(JSON.stringify({ configs }));
                     const backupFilename = `db_backup_${Date.now()}.json`;
-                    const { error: backupUploadError } = await sb.storage.from('kincore-backups').upload(backupFilename, backupBlob, { contentType: 'application/json' });
+                    const { error: backupUploadError } = await this.client.storage.from('kincore-backups').upload(backupFilename, backupBlob, { contentType: 'application/json' });
                     if (backupUploadError) {
                         console.warn('[jobsEngine] Backup bucket upload failed:', backupUploadError.message);
                     }
@@ -319,7 +209,7 @@ class JobsEngine {
                     }
                     
                     // Query DB to hide minors
-                    const { data: users, error: dbError } = await sb.from('users').select('*').gte('age', 18);
+                    const { data: users, error: dbError } = await this.client.from('users').select('*').gte('age', 18);
                     
                     const doc = new PDFDocument();
                     const tempPath = path.join(os.tmpdir(), `report_${Date.now()}.pdf`);
@@ -334,7 +224,7 @@ class JobsEngine {
                     await new Promise(resolve => stream.on('finish', resolve));
                     
                     const pdfBuffer = fs.readFileSync(tempPath);
-                    const { error: uploadError } = await sb.storage.from('kincore-reports').upload(`report_${Date.now()}.pdf`, pdfBuffer, { contentType: 'application/pdf' });
+                    const { error: uploadError } = await this.client.storage.from('kincore-reports').upload(`report_${Date.now()}.pdf`, pdfBuffer, { contentType: 'application/pdf' });
                     
                     fs.unlinkSync(tempPath);
                     if (uploadError) console.warn('[jobsEngine] PDF bucket upload failed:', uploadError.message);
@@ -350,11 +240,11 @@ class JobsEngine {
                         throw new Error("sharp not installed. Please run 'npm install sharp'");
                     }
 
-                    const { data: rawImages, error: rawError } = await sb.from('media').select('*').eq('type', 'image_raw').limit(10);
+                    const { data: rawImages, error: rawError } = await this.client.from('media').select('*').eq('type', 'image_raw').limit(10);
                     if (!rawError && rawImages && rawImages.length > 0) {
                         for (const img of rawImages) {
                             if (!img.file_path) continue;
-                            const { data: fileData, error: downloadError } = await sb.storage.from('media').download(img.file_path);
+                            const { data: fileData, error: downloadError } = await this.client.storage.from('media').download(img.file_path);
                             if (!downloadError && fileData) {
                                 const buffer = Buffer.from(await fileData.arrayBuffer());
                                 const compressedBuffer = await sharp(buffer)
@@ -363,10 +253,10 @@ class JobsEngine {
                                     .toBuffer();
                                 
                                 const newPath = img.file_path.replace('_raw', '_compressed') + '.webp';
-                                const { error: uploadError } = await sb.storage.from('media').upload(newPath, compressedBuffer, { contentType: 'image/webp' });
+                                const { error: uploadError } = await this.client.storage.from('media').upload(newPath, compressedBuffer, { contentType: 'image/webp' });
                                 
                                 if (!uploadError) {
-                                    await sb.from('media').update({ type: 'image_compressed', file_path: newPath }).eq('id', img.id);
+                                    await this.client.from('media').update({ type: 'image_compressed', file_path: newPath }).eq('id', img.id);
                                 }
                             }
                         }
@@ -377,15 +267,15 @@ class JobsEngine {
                 case 'JOB-SUBSCRIPTION': {
                     // Subscription status sync and feature gating
                     const now = new Date().toISOString();
-                    const { data: expiredSubs, error: subError } = await sb.from('subscriptions').select('id, user_id, family_space_id').lt('expires_at', now).eq('status', 'active');
+                    const { data: expiredSubs, error: subError } = await this.client.from('subscriptions').select('id, user_id, family_space_id').lt('expires_at', now).eq('status', 'active');
                     if (!subError && expiredSubs && expiredSubs.length > 0) {
                         const subIds = expiredSubs.map(s => s.id);
                         const spaceIds = expiredSubs.map(s => s.family_space_id).filter(id => id);
                         
-                        await sb.from('subscriptions').update({ status: 'expired' }).in('id', subIds);
+                        await this.client.from('subscriptions').update({ status: 'expired' }).in('id', subIds);
                         // Downgrade family spaces to free tier if subscription expired
                         if (spaceIds.length > 0) {
-                            await sb.from('family_spaces').update({ plan_tier: 'free', features_gated: true }).in('id', spaceIds);
+                            await this.client.from('family_spaces').update({ plan_tier: 'free', features_gated: true }).in('id', spaceIds);
                         }
                     }
                     break;
@@ -393,7 +283,7 @@ class JobsEngine {
 
                 case 'JOB-ABUSE': {
                     // Abuse report aggregation and escalation
-                    const { data: reports, error: reportError } = await sb.from('abuse_reports').select('reported_user_id').eq('status', 'pending');
+                    const { data: reports, error: reportError } = await this.client.from('abuse_reports').select('reported_user_id').eq('status', 'pending');
                     if (!reportError && reports && reports.length > 0) {
                         const counts = {};
                         reports.forEach(r => {
@@ -403,11 +293,11 @@ class JobsEngine {
                         // Escalate if reported 3 or more times
                         for (const [userId, count] of Object.entries(counts)) {
                             if (count >= 3) {
-                                await sb.from('users').update({ status: 'suspended', suspended_reason: 'Multiple abuse reports pending review' }).eq('id', userId);
+                                await this.client.from('users').update({ status: 'suspended', suspended_reason: 'Multiple abuse reports pending review' }).eq('id', userId);
                             }
                         }
                         
-                        await sb.from('abuse_reports').update({ status: 'processed' }).eq('status', 'pending');
+                        await this.client.from('abuse_reports').update({ status: 'processed' }).eq('status', 'pending');
                     }
                     break;
                 }
@@ -415,10 +305,10 @@ class JobsEngine {
                 case 'JOB-STORY-EXPIRY': {
                     // Expiring 24-hour stories
                     const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-                    const { data: oldStories, error: storyError } = await sb.from('stories').select('id').lt('created_at', twentyFourHoursAgo).eq('status', 'active');
+                    const { data: oldStories, error: storyError } = await this.client.from('stories').select('id').lt('created_at', twentyFourHoursAgo).eq('status', 'active');
                     if (!storyError && oldStories && oldStories.length > 0) {
                         const ids = oldStories.map(s => s.id);
-                        await sb.from('stories').update({ status: 'expired' }).in('id', ids);
+                        await this.client.from('stories').update({ status: 'expired' }).in('id', ids);
                     }
                     break;
                 }
@@ -426,25 +316,24 @@ class JobsEngine {
                 case 'JOB-WEBHOOK-RETRY':
                 case 'JOB-DEADLETTER-RECOVERY':
                 default:
-                    // MOCK EXECUTION DELAY for unconfigured jobs
-                    await new Promise(res => setTimeout(res, 2000));
-                    break;
+                    throw new Error('Scheduled handler is not implemented for ' + job.id);
             }
             
             const durationMs = Date.now() - startTime;
             
             // Mark Success
-            await sb.from('background_jobs').update({
+            await this.client.from('background_jobs').update({
                 status: 'success',
                 last_run_duration: `${durationMs}ms`,
-                success_count: (job.success_count || 0) + 1
+                success_count: (job.success_count || 0) + 1,
+                failure_reason: null
             }).eq('id', job.id);
             
         } catch (err) {
             const durationMs = Date.now() - startTime;
             
             // Mark Failure
-            await sb.from('background_jobs').update({
+            await this.client.from('background_jobs').update({
                 status: 'failed',
                 last_run_duration: `${durationMs}ms`,
                 failure_reason: err.message,
@@ -454,7 +343,7 @@ class JobsEngine {
             this.activeJobsCount--;
             // Clear worker's current job state if completely idle
             if (this.activeJobsCount === 0) {
-                await sb.from('system_workers').update({ current_job_id: null }).eq('id', this.workerId);
+                await this.client.from('system_workers').update({ current_job_id: null }).eq('id', this.workerId);
             }
         }
     }

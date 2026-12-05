@@ -201,6 +201,13 @@ app.listen(PORT, HOST, async () => {
 
     startTelemetryCron(); // Start tracking telemetry in the background
     await initWorkerHeartbeat(); // Start background worker heartbeat
+    try {
+        const { default: jobsEngine } = await import('./src/admin/services/jobsEngine.js');
+        await jobsEngine.start();
+    } catch (error) {
+        console.error('[Startup] Scheduler initialization failed:', error.message);
+    }
+
 
     // Gift exchange: check due draws once a minute so configured draw times
     // are honored closely without needing an external scheduler.

@@ -1330,6 +1330,7 @@ export const updateSchedule = async (req, res) => {
 
         const updates = {
             schedule_cron: finalCron,
+            schedule: finalCron,
             next_run: next_run,
             priority: priority ? parseInt(priority) : 50,
             timeout_limit: timeout_limit ? parseInt(timeout_limit) : 300000,
