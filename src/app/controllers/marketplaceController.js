@@ -1,5 +1,6 @@
 import { supabase } from '../../config/supabaseClient.js';
 import { uploadFile, BUCKETS } from '../../config/storageClient.js';
+import { sellerGroupLabel } from '../utils/marketplaceRules.js';
 
 const LISTING_COLUMNS = [
     'title', 'description', 'price', 'category', 'condition', 'location',
@@ -25,6 +26,72 @@ export const pickListingFields = (body = {}) => {
     return row;
 };
 
+const formatListings = async (listings = []) => {
+    const familyIds = [...new Set(listings.map((listing) => listing.family_space_id).filter(Boolean))];
+    const sellerIds = [...new Set(listings.map((listing) => listing.seller_id).filter(Boolean))];
+    const membershipsByOwner = new Map();
+    const branchNames = new Map();
+
+    if (familyIds.length && sellerIds.length) {
+        const { data: memberships, error: membershipError } = await supabase
+            .from('family_memberships')
+            .select('family_space_id,user_id,branch_id')
+            .eq('status', 'active')
+            .in('family_space_id', familyIds)
+            .in('user_id', sellerIds);
+
+        if (membershipError) throw membershipError;
+
+        for (const membership of memberships || []) {
+            membershipsByOwner.set(`${membership.family_space_id}:${membership.user_id}`, membership);
+        }
+
+        const branchIds = [...new Set((memberships || []).map((membership) => membership.branch_id).filter(Boolean))];
+        if (branchIds.length) {
+            const { data: branches, error: branchError } = await supabase
+                .from('family_branches')
+                .select('id,name,family_space_id')
+                .in('id', branchIds);
+
+            if (branchError) throw branchError;
+            for (const branch of branches || []) branchNames.set(branch.id, branch);
+        }
+    }
+
+    return listings.map((listing) => {
+        const seller = listing.seller || {};
+        const family = listing.family || {};
+        const membership = membershipsByOwner.get(`${listing.family_space_id}:${listing.seller_id}`);
+        const branch = membership?.branch_id ? branchNames.get(membership.branch_id) : null;
+        const branchName = branch?.family_space_id === listing.family_space_id ? branch.name : null;
+        const familyName = family.name || null;
+        const sellerName = [seller.first_name, seller.last_name].filter(Boolean).join(' ').trim();
+
+        return {
+            id: listing.id,
+            title: listing.title,
+            price: listing.price,
+            is_negotiable: listing.is_negotiable,
+            category: listing.category,
+            condition: listing.condition,
+            location: listing.location,
+            description: listing.description,
+            image: listing.image_urls?.[0] || '',
+            image_urls: listing.image_urls || [],
+            seller_id: listing.seller_id,
+            seller_name: sellerName || 'Unknown',
+            seller_avatar: seller.avatar_url || '',
+            seller_label: sellerGroupLabel(familyName, branchName),
+            seller_family_name: familyName,
+            seller_branch_name: branchName,
+            status: listing.status,
+            moderation_status: listing.moderation_status,
+            family_moderation_status: listing.family_moderation_status,
+            created_at: listing.created_at,
+        };
+    });
+};
+
 /**
  * List marketplace listings with search, category, and condition filters.
  * GET /api/marketplace?search=&category=&condition=&family_space_id=
@@ -36,16 +103,19 @@ export const getListings = async (req, res) => {
 
         let query = supabase
             .from('marketplace_listings')
-            .select('*, seller:users!seller_id(first_name, last_name, avatar_url)')
+            .select('*, seller:users!seller_id(id,first_name,last_name,avatar_url), family:family_spaces!family_space_id(id,name)')
             .neq('status', 'deleted')
             .order('created_at', { ascending: false });
 
         if (userId) {
             query = query.or(
-                `and(status.eq.active,moderation_status.eq.approved),seller_id.eq.${userId}`
+                `and(status.eq.active,moderation_status.eq.approved,or(family_space_id.is.null,family_moderation_status.eq.approved)),seller_id.eq.${userId}`
             );
         } else {
-            query = query.eq('status', 'active').eq('moderation_status', 'approved');
+            query = query
+                .eq('status', 'active')
+                .eq('moderation_status', 'approved')
+                .or('family_space_id.is.null,family_moderation_status.eq.approved');
         }
 
         // If family context, filter by family space
@@ -68,25 +138,7 @@ export const getListings = async (req, res) => {
         const { data, error } = await query;
         if (error) throw error;
 
-        // Format for app consumption
-        const formatted = data.map(listing => ({
-            id: listing.id,
-            title: listing.title,
-            price: listing.price,
-            is_negotiable: listing.is_negotiable,
-            category: listing.category,
-            condition: listing.condition,
-            location: listing.location,
-            description: listing.description,
-            image: listing.image_urls?.[0] || '',           // Primary image for grid view
-            image_urls: listing.image_urls || [],           // All images for detail view
-            seller_id: listing.seller_id,
-            seller_name: listing.seller ? `${listing.seller.first_name} ${listing.seller.last_name}` : 'Unknown',
-            seller_avatar: listing.seller?.avatar_url || '',
-            status: listing.status,
-            moderation_status: listing.moderation_status,
-            created_at: listing.created_at,
-        }));
+        const formatted = await formatListings(data || []);
 
         res.json(formatted);
     } catch (err) {
@@ -104,28 +156,59 @@ export const getListing = async (req, res) => {
 
         const { data, error } = await supabase
             .from('marketplace_listings')
-            .select('*, seller:users!seller_id(first_name, last_name, avatar_url)')
+            .select('*, seller:users!seller_id(id,first_name,last_name,avatar_url), family:family_spaces!family_space_id(id,name)')
             .eq('id', id)
-            .single();
+            .maybeSingle();
 
         if (error) throw error;
+        if (!data) return res.status(404).json({ error: 'Listing not found.' });
+        const isSeller = req.user?.id && data.seller_id === req.user.id;
+        const isPublished = data.status === 'active'
+            && data.moderation_status === 'approved'
+            && (!data.family_space_id || data.family_moderation_status === 'approved');
+        if (data.status === 'deleted' || (!isSeller && !isPublished)) {
+            return res.status(404).json({ error: 'Listing not found.' });
+        }
 
+        const [listing] = await formatListings([data]);
+        res.json(listing);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
+
+/** Public seller profile with only listings that have passed review. */
+export const getSellerProfile = async (req, res) => {
+    try {
+        const { sellerId } = req.params;
+        const { data: seller, error: sellerError } = await supabase
+            .from('users')
+            .select('id,first_name,last_name,avatar_url')
+            .eq('id', sellerId)
+            .maybeSingle();
+
+        if (sellerError) throw sellerError;
+        if (!seller) return res.status(404).json({ error: 'Seller not found.' });
+
+        const { data: listings, error: listingError } = await supabase
+            .from('marketplace_listings')
+            .select('*, seller:users!seller_id(id,first_name,last_name,avatar_url), family:family_spaces!family_space_id(id,name)')
+            .eq('seller_id', sellerId)
+            .eq('status', 'active')
+            .eq('moderation_status', 'approved')
+            .or('family_space_id.is.null,family_moderation_status.eq.approved')
+            .order('created_at', { ascending: false });
+
+        if (listingError) throw listingError;
+
+        const fullName = [seller.first_name, seller.last_name].filter(Boolean).join(' ').trim();
         res.json({
-            id: data.id,
-            title: data.title,
-            price: data.price,
-            is_negotiable: data.is_negotiable,
-            category: data.category,
-            condition: data.condition,
-            location: data.location,
-            description: data.description,
-            image: data.image_urls?.[0] || '',
-            image_urls: data.image_urls || [],
-            seller_id: data.seller_id,
-            seller_name: data.seller ? `${data.seller.first_name} ${data.seller.last_name}` : 'Unknown',
-            seller_avatar: data.seller?.avatar_url || '',
-            status: data.status,
-            created_at: data.created_at,
+            seller: {
+                id: seller.id,
+                name: fullName || 'Member',
+                avatar_url: seller.avatar_url || '',
+            },
+            listings: await formatListings(listings || []),
         });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -145,6 +228,22 @@ export const createListing = async (req, res) => {
             return res.status(400).json({ error: 'title, price, category, and condition are required' });
         }
 
+        const needsFamilyApproval = Boolean(family_space_id);
+        if (needsFamilyApproval) {
+            const { data: membership, error: membershipError } = await supabase
+                .from('family_memberships')
+                .select('id')
+                .eq('family_space_id', family_space_id)
+                .eq('user_id', user.id)
+                .eq('status', 'active')
+                .maybeSingle();
+
+            if (membershipError) throw membershipError;
+            if (!membership) {
+                return res.status(403).json({ error: 'You must be an active family member to list an item for this family.' });
+            }
+        }
+
         // Upload all images
         let image_urls = [];
         if (req.files && req.files.length > 0) {
@@ -155,12 +254,6 @@ export const createListing = async (req, res) => {
                 image_urls.push(url);
             }
         }
-
-        // Family listings wait for family-admin approval.
-        // Listings with no family never reach that queue, so publish them immediately.
-        const needsFamilyApproval = Boolean(family_space_id);
-        const initialStatus = needsFamilyApproval ? 'pending' : 'active';
-        const initialModeration = needsFamilyApproval ? 'pending' : 'approved';
 
         const { data, error } = await supabase
             .from('marketplace_listings')
@@ -175,9 +268,9 @@ export const createListing = async (req, res) => {
                 description,
                 is_negotiable: is_negotiable === 'true' || is_negotiable === true,
                 image_urls,
-                status: initialStatus,
-                moderation_status: initialModeration,
-                family_moderation_status: initialModeration,
+                status: 'pending',
+                moderation_status: 'pending',
+                family_moderation_status: needsFamilyApproval ? 'pending' : 'approved',
             })
             .select()
             .single();
@@ -185,8 +278,8 @@ export const createListing = async (req, res) => {
         if (error) throw error;
         res.status(201).json({
             message: needsFamilyApproval
-                ? 'request sent to admin'
-                : 'Listing published',
+                ? 'Listing submitted for family and marketplace review.'
+                : 'Listing submitted for marketplace review.',
             data
         });
     } catch (err) {
@@ -222,7 +315,7 @@ export const updateListing = async (req, res) => {
         // Ensure only seller can update
         const { data: existing, error: fetchErr } = await supabase
             .from('marketplace_listings')
-            .select('seller_id')
+            .select('seller_id,family_space_id')
             .eq('id', id)
             .single();
 
@@ -233,7 +326,14 @@ export const updateListing = async (req, res) => {
 
         const { data, error } = await supabase
             .from('marketplace_listings')
-            .update({ ...updates, updated_at: new Date().toISOString() })
+            .update({
+                ...updates,
+                status: 'pending',
+                moderation_status: 'pending',
+                family_moderation_status: existing.family_space_id ? 'pending' : 'approved',
+                moderation_note: null,
+                updated_at: new Date().toISOString(),
+            })
             .eq('id', id)
             .select()
             .single();

@@ -1,6 +1,75 @@
 import { supabase } from '../../config/supabaseClient.js';
 import { logActivity } from '../../utils/logger.js';
 import crypto from 'crypto';
+import { campaignMatchesAudience } from '../../app/utils/marketplaceRules.js';
+
+/** Read-only ad serving. This endpoint never creates campaigns or changes KCC state. */
+export const getActiveCampaignSlot = async (req, res) => {
+    try {
+        const { placement } = req.params;
+        const today = new Date().toISOString().slice(0, 10);
+        const viewer = { language: req.query.language || null };
+        const requestedFamilyId = req.query.family_space_id;
+
+        // A family-targeted slot is shown only after verifying current membership.
+        if (req.user?.id && requestedFamilyId) {
+            const { data: membership, error: membershipError } = await supabase
+                .from('family_memberships')
+                .select('branch_id')
+                .eq('family_space_id', requestedFamilyId)
+                .eq('user_id', req.user.id)
+                .eq('status', 'active')
+                .maybeSingle();
+
+            if (membershipError) throw membershipError;
+            if (membership) {
+                viewer.familySpaceId = requestedFamilyId;
+                viewer.branchId = membership.branch_id || null;
+
+                if (membership.branch_id) {
+                    const { data: branch, error: branchError } = await supabase
+                        .from('family_branches')
+                        .select('region')
+                        .eq('id', membership.branch_id)
+                        .eq('family_space_id', requestedFamilyId)
+                        .maybeSingle();
+
+                    if (branchError) throw branchError;
+                    viewer.region = branch?.region || null;
+                }
+            }
+        }
+
+        const { data: campaigns, error } = await supabase
+            .from('ad_campaigns')
+            .select('id,title,description,placement,start_date,end_date,target_audience,media_url')
+            .eq('placement', placement)
+            .eq('status', 'scheduled')
+            .eq('payment_status', 'deducted')
+            .lte('start_date', today)
+            .gte('end_date', today)
+            .order('created_at', { ascending: false });
+
+        if (error) throw error;
+
+        const campaign = (campaigns || []).find((item) => campaignMatchesAudience(item.target_audience, viewer));
+        if (!campaign) return res.json({ campaign: null });
+
+        res.json({
+            campaign: {
+                id: campaign.id,
+                title: campaign.title,
+                description: campaign.description,
+                placement: campaign.placement,
+                media_url: campaign.media_url,
+                start_date: campaign.start_date,
+                end_date: campaign.end_date,
+            },
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+};
 
 // MOCK BIGK API FOR KCC COIN
 const mockBigKApi = {

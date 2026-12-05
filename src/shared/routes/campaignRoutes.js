@@ -1,8 +1,12 @@
 import express from 'express';
-import { createCampaign, getCampaigns, reviewCampaign } from '../controllers/campaignController.js';
+import { createCampaign, getCampaigns, reviewCampaign, getActiveCampaignSlot } from '../controllers/campaignController.js';
 import { authMiddleware } from '../../middleware/authMiddleware.js';
+import { optionalAuthMiddleware } from '../../middleware/optionalAuthMiddleware.js';
 
 const router = express.Router();
+
+// Public, read-only campaign serving for configured placements.
+router.get('/slots/:placement', optionalAuthMiddleware, getActiveCampaignSlot);
 
 router.use(authMiddleware);
 

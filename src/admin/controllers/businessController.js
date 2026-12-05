@@ -1097,6 +1097,7 @@ export const getMarketplaceQueue = async (req, res) => {
                 seller:users (first_name, last_name, email)
             `)
             .eq('moderation_status', 'pending')
+            .or('family_space_id.is.null,family_moderation_status.eq.approved')
             .order('created_at', { ascending: true });
 
         if (error) throw error;
@@ -1119,20 +1120,37 @@ export const moderateListing = async (req, res) => {
             return res.status(400).json({ error: 'Invalid status' });
         }
 
+        const { data: existing, error: fetchError } = await supabase
+            .from('marketplace_listings')
+            .select('id,family_space_id,family_moderation_status,moderation_status')
+            .eq('id', id)
+            .maybeSingle();
+
+        if (fetchError) throw fetchError;
+        if (!existing) return res.status(404).json({ error: 'Listing not found.' });
+        if (existing.moderation_status !== 'pending') {
+            return res.status(409).json({ error: 'This listing is no longer waiting for marketplace review.' });
+        }
+        if (status === 'approved' && existing.family_space_id && existing.family_moderation_status !== 'approved') {
+            return res.status(409).json({ error: 'Family approval is required before marketplace approval.' });
+        }
+
         const { data, error } = await supabase
             .from('marketplace_listings')
             .update({
                 moderation_status: status,
-                family_moderation_status: status, // Sync final platform decision to family layer
                 status: status === 'approved' ? 'active' : 'rejected',
                 moderation_note: note,
                 updated_at: new Date()
             })
             .eq('id', id)
+            .eq('moderation_status', 'pending')
+            .or('family_space_id.is.null,family_moderation_status.eq.approved')
             .select()
-            .single();
+            .maybeSingle();
 
         if (error) throw error;
+        if (!data) return res.status(409).json({ error: 'Listing review state changed. Refresh the queue and try again.' });
 
         await supabase.from('audit_logs').insert({
             actor_id: user.id,

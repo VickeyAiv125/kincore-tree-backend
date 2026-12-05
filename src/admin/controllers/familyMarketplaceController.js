@@ -10,7 +10,6 @@ export const getPendingListings = async (req, res) => {
             .from('marketplace_listings')
             .select('*, seller:users!seller_id(first_name, last_name, avatar_url, email)')
             .eq('family_space_id', id)
-            // Fetch everything except deleted or fully globally rejected (optional: you might want to show rejected)
             .neq('status', 'deleted')
             .order('created_at', { ascending: false });
 
@@ -26,21 +25,22 @@ export const approveListing = async (req, res) => {
         const { id, listingId } = req.params;
         const { user } = req;
 
-        // Family admin approves -> fully approves at both levels
         const { data, error } = await supabase
             .from('marketplace_listings')
             .update({ 
                 family_moderation_status: 'approved', 
-                moderation_status: 'approved',
-                status: 'active',
+                status: 'pending',
                 updated_at: new Date() 
             })
             .eq('id', listingId)
             .eq('family_space_id', id)
+            .eq('family_moderation_status', 'pending')
+            .eq('moderation_status', 'pending')
             .select()
-            .single();
+            .maybeSingle();
 
         if (error) throw error;
+        if (!data) return res.status(409).json({ error: 'This listing is no longer waiting for family review.' });
 
         await supabase.from('audit_logs').insert({
             actor_id: user.id,
@@ -61,21 +61,22 @@ export const rejectListing = async (req, res) => {
         const { id, listingId } = req.params;
         const { user } = req;
 
-        // Family admin rejects -> both statuses become rejected
         const { data, error } = await supabase
             .from('marketplace_listings')
             .update({ 
                 family_moderation_status: 'rejected',
-                moderation_status: 'rejected', 
                 status: 'rejected', 
                 updated_at: new Date() 
             })
             .eq('id', listingId)
             .eq('family_space_id', id)
+            .eq('family_moderation_status', 'pending')
+            .eq('moderation_status', 'pending')
             .select()
-            .single();
+            .maybeSingle();
 
         if (error) throw error;
+        if (!data) return res.status(409).json({ error: 'This listing is no longer waiting for family review.' });
 
         await supabase.from('audit_logs').insert({
             actor_id: user.id,
@@ -161,6 +162,7 @@ export const updateListing = async (req, res) => {
 
         const updateData = {
             ...updates,
+            status: 'pending',
             family_moderation_status: 'approved',
             moderation_status: 'pending',
             updated_at: new Date().toISOString()
