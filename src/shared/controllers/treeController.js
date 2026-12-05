@@ -6,6 +6,14 @@ import { enrichPersonWithAccountDob, fillPersonsDobFromUsers } from '../utils/pe
 import { collectDisconnectedPersonIds } from '../utils/treePruneDisconnected.js';
 import { normalizeFamilyRole } from '../../utils/familyRolePolicy.js';
 import { recordRewardSubmission } from '../../services/rewardSubmissionService.js';
+import {
+    createTreeWebviewCode,
+    decryptTreeWebviewToken,
+    encryptTreeWebviewToken,
+    hashTreeWebviewCode,
+    isValidTreeWebviewCode,
+    TREE_WEBVIEW_CODE_TTL_SECONDS,
+} from '../utils/treeWebviewAuth.js';
 
 const PARENT_ROLES = new Set(['father', 'mother', 'parent']);
 const PARENT_LINKS = new Set(['biological', 'adoptive', 'step-parent', 'foster', 'guardian', 'godparent', 'other', 'unknown']);
@@ -1812,7 +1820,7 @@ export const updatePerson = async (req, res) => {
 /**
  * GET /tree/webview-url — signed-in mobile app URL for admin family-tree WebView.
  * Query: family_space_id (required)
- * Returns https://uat-admin.kincore.com/family-tree/webview/{family_space_id}?view=app&token=...
+ * Returns a URL containing a short-lived, one-time code (never the access token).
  */
 export const getTreeWebviewUrl = async (req, res) => {
     try {
@@ -1831,9 +1839,7 @@ export const getTreeWebviewUrl = async (req, res) => {
         }
 
         const authHeader = String(req.headers.authorization || '');
-        const bearerToken = authHeader.startsWith('Bearer ')
-            ? authHeader.slice(7).trim()
-            : String(req.query.token || '').trim();
+        const bearerToken = authHeader.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() || '';
 
         if (!bearerToken) {
             return res.status(401).json({ error: 'Bearer token required' });
@@ -1850,15 +1856,42 @@ export const getTreeWebviewUrl = async (req, res) => {
             return res.status(403).json({ error: 'Access denied. You are not a member of this family space.' });
         }
 
+        const now = new Date();
+        const expiresAt = new Date(
+            now.getTime() + TREE_WEBVIEW_CODE_TTL_SECONDS * 1000,
+        ).toISOString();
+
+        // This table contains only temporary authentication handoffs. Remove
+        // expired codes here so abandoned opens do not accumulate indefinitely.
+        const { error: cleanupError } = await supabase
+            .from('tree_webview_auth_codes')
+            .delete()
+            .lt('expires_at', now.toISOString());
+        if (cleanupError) throw cleanupError;
+
+        const code = createTreeWebviewCode();
+        const encryptedToken = encryptTreeWebviewToken(bearerToken);
+        const { error: insertError } = await supabase
+            .from('tree_webview_auth_codes')
+            .insert({
+                code_hash: hashTreeWebviewCode(code),
+                user_id: user.id,
+                family_space_id: familySpaceId,
+                ...encryptedToken,
+                expires_at: expiresAt,
+            });
+        if (insertError) throw insertError;
+
         const frontendBase = String(process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/$/, '');
         const params = new URLSearchParams({
             view: 'app',
-            token: bearerToken,
+            code,
             // Bust SPA/iframe caches whenever tree is opened in the app
             _v: String(Date.now()),
         });
         const url = `${frontendBase}/family-tree/webview/${familySpaceId}?${params.toString()}`;
 
+        res.set('Cache-Control', 'no-store, private');
         res.json({
             url,
             family_space_id: familySpaceId,
@@ -1866,5 +1899,58 @@ export const getTreeWebviewUrl = async (req, res) => {
         });
     } catch (err) {
         res.status(500).json({ error: err.message });
+    }
+};
+
+/**
+ * Atomically consume a short-lived tree WebView handoff code.
+ * POST /tree/webview-auth/exchange { code }
+ */
+export const exchangeTreeWebviewAuthCode = async (req, res) => {
+    try {
+        const code = String(req.body?.code || '').trim();
+        if (!isValidTreeWebviewCode(code)) {
+            return res.status(401).json({ error: 'Tree session code is invalid or expired.' });
+        }
+
+        const { data: handoff, error } = await supabase
+            .from('tree_webview_auth_codes')
+            .delete()
+            .eq('code_hash', hashTreeWebviewCode(code))
+            .gt('expires_at', new Date().toISOString())
+            .select('user_id,family_space_id,token_ciphertext,token_iv,token_auth_tag')
+            .maybeSingle();
+
+        if (error) throw error;
+        if (!handoff) {
+            return res.status(401).json({ error: 'Tree session code is invalid or expired.' });
+        }
+
+        const accessToken = decryptTreeWebviewToken(handoff);
+        const { data: authData, error: authError } = await supabase.auth.getUser(accessToken);
+        if (authError || !authData?.user || authData.user.id !== handoff.user_id) {
+            return res.status(401).json({ error: 'The signed-in session is no longer valid.' });
+        }
+
+        const { data: membership, error: membershipError } = await supabase
+            .from('family_memberships')
+            .select('role')
+            .eq('family_space_id', handoff.family_space_id)
+            .eq('user_id', handoff.user_id)
+            .maybeSingle();
+        if (membershipError) throw membershipError;
+        if (!membership) {
+            return res.status(403).json({ error: 'Access to this family space is no longer available.' });
+        }
+
+        res.set('Cache-Control', 'no-store, private');
+        res.set('Pragma', 'no-cache');
+        return res.json({
+            access_token: accessToken,
+            family_space_id: handoff.family_space_id,
+        });
+    } catch (err) {
+        console.error('[TREE WEBVIEW AUTH] Handoff exchange failed:', err.message);
+        return res.status(500).json({ error: 'Could not open the family tree session.' });
     }
 };

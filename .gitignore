@@ -7,5 +7,5 @@ scratch/
 check_*.js
 check_*.cjs
 debug_*.js
-verify_db_rels.js
-create_backup_table.js
+# verify_db_rels.js
+# create_backup_table.js
